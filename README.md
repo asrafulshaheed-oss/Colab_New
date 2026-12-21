@@ -1,6 +1,8 @@
 # Colab_New
 
-Open any notebook in Google Colab with a single click:
+Open any notebook in Google Colab with a single click.
+
+Mirrored on GitHub: [boss-defender/Colab_New](https://github.com/boss-defender/Colab_New) · [asrafulshaheed-oss/Colab_New](https://github.com/asrafulshaheed-oss/Colab_New)
 
 | Notebook | Open in Colab |
 |---|---|
@@ -10,3 +12,6 @@ Open any notebook in Google Colab with a single click:
 | Qwen4_35B_A3B_Ora_Colab_Companion_v1.ipynb | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/boss-defender/Colab_New/blob/main/Qwen4_35B_A3B_Ora_Colab_Companion_v1.ipynb) |
 | Qwen4_35B_A3B_Uncensored_Colab_Chat_v1.ipynb | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/boss-defender/Colab_New/blob/main/Qwen4_35B_A3B_Uncensored_Colab_Chat_v1.ipynb) |
 | Qwen4_35B_A3B_Uncensored_GSQ_RCO_Colab_Companion_v1.ipynb | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/boss-defender/Colab_New/blob/main/Qwen4_35B_A3B_Uncensored_GSQ_RCO_Colab_Companion_v1.ipynb) |
+| AtomicChat_Muse-Glimmer-1.5-30B_Colab_Chat_v1.ipynb | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/boss-defender/Colab_New/blob/main/AtomicChat_Muse-Glimmer-1.5-30B_Colab_Chat_v1.ipynb) |
+| AtomicChat_Muse-Glimmer-1.5-30B-Uncensored_Colab_Chat_v1.ipynb | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/boss-defender/Colab_New/blob/main/AtomicChat_Muse-Glimmer-1.5-30B-Uncensored_Colab_Chat_v1.ipynb) |
+| unsloth_Muse-Glimmer-1.5-30B_Colab_Chat_v1.ipynb | [![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/boss-defender/Colab_New/blob/main/unsloth_Muse-Glimmer-1.5-30B_Colab_Chat_v1.ipynb) |
