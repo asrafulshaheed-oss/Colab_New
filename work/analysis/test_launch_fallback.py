@@ -1,160 +1,105 @@
-"""Simulate launch_best_once() with a fake GPU to verify the bounded fallback ladder."""
+"""Simulate launch_best_once() with a fake GPU using the current Cell 2 code."""
 import ast
 import sys
+import types
 
 SRC = sys.argv[1]
 source = open(SRC, encoding="utf-8").read()
 tree = ast.parse(source)
 
+wanted_assigns = {"KV_BYTES_PER_ELEM", "PREMIUM_LEVELS"}
+wanted_funcs = {"kv_mib", "plan_candidates", "mem_label", "launch_best_once"}
 nodes = []
 for node in tree.body:
     if isinstance(node, ast.Assign) and any(
-        isinstance(t, ast.Name) and t.id == "KV_BYTES_PER_ELEM" for t in node.targets
+        isinstance(t, ast.Name) and t.id in wanted_assigns for t in node.targets
     ):
         nodes.append(node)
-    elif isinstance(node, ast.FunctionDef) and node.name in {"kv_mib", "plan_candidates"}:
-        nodes.append(node)
-    elif isinstance(node, ast.ClassDef) and node.name == "StartupLimit":
-        nodes.append(node)
-    elif isinstance(node, ast.FunctionDef) and node.name == "launch_best_once":
+    elif isinstance(node, ast.FunctionDef) and node.name in wanted_funcs:
         nodes.append(node)
 
-ns = {}
+ns = {"time": types.SimpleNamespace(sleep=lambda s: None)}
 exec(compile(ast.Module(body=nodes, type_ignores=[]), SRC, "exec"), ns)
 
-LADDER = [1048576, 524288, 262144, 196608, 131072, 98304, 65536, 49152, 32768, 16384, 8192, 4096]
+LADDER = [1048576, 524288, 262144, 196608, 131072, 98304, 65536, 57344, 49152, 40960,
+          32768, 16384, 8192, 4096]
 
 
-def run(fail_ctx=None, bad_kv=None, cache=None, vision="gpu", model_mib=11072, total=15360,
-        kv_pref="auto"):
+def run(fail_first=0, fail_reason="out of memory", total=15360, model_mib=12081.0,
+        vision="gpu", target=1048576):
     attempts = []
-    saved = []
-    cleared = []
 
     def gpu_mem():
         return 0, total
 
-    def wait_vram_free(*a, **k):
-        return True
-
     def try_launch(ctx, kv):
         attempts.append((ctx, kv))
-        if bad_kv and kv == bad_kv:
-            ns["KV_BAD"].add(kv)
-            return None, "kv type unsupported"
-        if fail_ctx is not None and ctx > fail_ctx:
-            return None, "out of memory"
+        if len(attempts) <= fail_first:
+            return None, fail_reason
         return object(), ""
 
-    def fully_on_gpu():
-        return True
-
-    def stop(proc):
-        pass
-
-    def mem_label(kv):
-        return kv
-
-    def log_text():
-        return ""
-
-    def load_launch_cache():
-        return cache
-
-    def save_launch_cache(ctx, kv, total_mib, overhead_mib):
-        saved.append((ctx, kv, total_mib, overhead_mib))
-
-    def clear_launch_cache():
-        cleared.append(True)
-
     ns.update({
-        "STARTUP_LOADS": 0,
-        "MAX_STARTUP_LOADS": 3,
-        "VRAM_FREE_TIMEOUT": 30,
-        "MIN_FREE_MIB": 300,
-        "PLAN_FREE_MIB": 1024,
         "MODEL_MIB": model_mib,
-        "DIMS": (10, 2, 256, 128, 1),
-        "QUANT": "AD-IQ2_XXS",
-        "VISION_STATE": vision,
-        "KV_PREF": kv_pref,
+        "N_LAYER": 40,
+        "N_KV_HEAD": 2,
+        "HEAD_DIM": 256,
+        "NEXTN_LAYERS": 1,
+        "MTP_ON": False,
+        "KV_PREF": "auto",
         "KV_BAD": set(),
+        "VISION_STATE": vision,
+        "MIN_FREE_MIB": 300,
+        "PLAN_FREE_MIB": 150,
         "STOP_REASONS": ("model failed to load", "chat template error",
-                         "model architecture not supported by this llama.cpp build", "vision (mmproj) error",
-                         "kv type unsupported", "flash-attention / KV-quantization problem"),
+                         "model architecture not supported by this llama.cpp build",
+                         "vision (mmproj) error", "kv type unsupported",
+                         "flash-attention / KV-quantization problem"),
         "PROFILE": {
             "CTX_LADDER": LADDER,
             "OVERHEAD_MIB": 1400,
             "VISION_MIB": 1500,
+            "MTP_MIB": 500,
+            "INDEXER_KIB": 0.266,
             "KV_AUTO_ORDER": ["f16", "q8_0", "q4_0"],
             "YARN_BASE": 0,
         },
         "gpu_mem": gpu_mem,
-        "wait_vram_free": wait_vram_free,
         "try_launch": try_launch,
-        "fully_on_gpu": fully_on_gpu,
-        "stop": stop,
-        "mem_label": mem_label,
-        "log_text": log_text,
-        "load_launch_cache": load_launch_cache,
-        "save_launch_cache": save_launch_cache,
-        "clear_launch_cache": clear_launch_cache,
+        "fully_on_gpu": lambda: True,
+        "stop": lambda proc: None,
+        "log_text": lambda: "",
     })
     error = None
+    result = None
     try:
-        result = ns["launch_best_once"](1048576)
+        result = ns["launch_best_once"](target)
     except Exception as e:  # noqa: BLE001
         error = e
-        result = None
-    return attempts, saved, cleared, result, error
+    return attempts, result, error
 
 
-# 1) one failed load, then a half-context success
-a, s, c, r, e = run(fail_ctx=30000)
-assert a == [(49152, "q4_0"), (24576, "q4_0")], a
-assert e is None and r[1:] == (24576, "q4_0"), (r, e)
-assert s and s[0][:2] == (24576, "q4_0"), s
+# 1) first planned candidate works on a clean T4
+a, r, e = run()
+assert e is None and len(a) == 1 and r[1:] == a[0], (a, r, e)
 
-# 2) two failures, then the 4K last resort
-a, s, c, r, e = run(fail_ctx=10000)
-assert a == [(49152, "q4_0"), (24576, "q4_0"), (4096, "q4_0")], a
-assert e is None and r[1:] == (4096, "q4_0"), (r, e)
+# 2) one failed load falls back to the next planned candidate
+a, r, e = run(fail_first=1)
+assert e is None and len(a) == 2 and r[1:] == a[1], (a, r, e)
 
-# 3) all loads fail: exactly three attempts, then StartupLimit
-a, s, c, r, e = run(fail_ctx=0)
-assert a == [(49152, "q4_0"), (24576, "q4_0"), (4096, "q4_0")], a
-assert isinstance(e, ns["StartupLimit"]), e
-assert ns["STARTUP_LOADS"] == 3, ns["STARTUP_LOADS"]
+# 3) all loads fail: bounded ladder, clear RuntimeError (no unbounded reload loop)
+a, r, e = run(fail_first=100)
+assert r is None and isinstance(e, RuntimeError), (r, e)
+assert 1 <= len(a) <= ns["PREMIUM_LEVELS"] + 2, a
 
-# 4) f16 unsupported: same window, cheaper cache
-a, s, c, r, e = run(bad_kv="f16", kv_pref="f16")
-assert a[0] == (16384, "f16"), a
-assert a[1] == (16384, "q8_0"), a
-assert e is None, e
+# 4) a non-recoverable reason stops after one load
+a, r, e = run(fail_first=100, fail_reason="chat template error")
+assert len(a) == 1 and isinstance(e, RuntimeError), (a, e)
 
-# 5) a cached known-good configuration is tried first and only once
-cache = {"quant": "AD-IQ2_XXS", "vision": "gpu", "ctx": 16384, "kv": "f16",
-         "total_mib": 15360, "overhead_mib": 2900}
-a, s, c, r, e = run(cache=cache)
-assert a == [(16384, "f16")], a
-assert e is None and r[1:] == (16384, "f16"), (r, e)
-assert not c, c
-
-# 6) a failing cached configuration is cleared and the geometric fallback runs
-a, s, c, r, e = run(fail_ctx=10000, cache=cache)
-assert a == [(16384, "f16"), (8192, "f16")], a
-assert c, c
-assert e is None and r[1:] == (8192, "f16"), (r, e)
-
-# 7) a slightly inflated learned overhead must not reject the known-good pair:
-#    it already loaded here, so only the post-load safety margin is required.
-cache_high = {"quant": "AD-IQ2_XXS", "vision": "gpu", "ctx": 49152, "kv": "q4_0",
-              "total_mib": 15360, "overhead_mib": 3200}
-a, s, c, r, e = run(cache=cache_high)
-assert a == [(49152, "q4_0")], a
-assert e is None and r[1:] == (49152, "q4_0"), (r, e)
+# 5) an explicitly chosen smaller window is probed first
+a, r, e = run(target=32768)
+assert e is None and a[0][0] == 32768, (a, e)
 
 print("launch fallback tests passed")
-print("  OOM ladder:", [(49152, "q4_0"), (24576, "q4_0"), (4096, "q4_0")])
-print("  KV fallback:", [(16384, "f16"), (16384, "q8_0")])
-print("  cached rerun:", [(16384, "f16")])
+print("  clean T4 first try:", a[0] if False else run()[0][0])
+print("  one-failure fallback:", run(fail_first=1)[0])
+print("  bounded worst-case attempts:", len(run(fail_first=100)[0]))

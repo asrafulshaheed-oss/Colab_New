@@ -16,7 +16,7 @@ If you see `glibc 2.35 < 2.38` or a driver warning, let the source build finish 
 
 ### Cell 1 is slow at the model download
 
-The 2.6 bpw model is **23.4 GB**: 11.87 GB of weights + the **11.52 GB PLE / n-gram table**. 3.5 bpw is 27.0 GB. The two shards, the 0.9 GB vision encoder, the binary and the tools download in parallel, so the critical path is the Hugging Face CDN. Re-run Cell 1 after a disconnect: `hf_hub_download` resumes completed files. **Do not delete `/content/models`** between retries.
+The 2.6 bpw model is **23.4 GB**: 11.87 GB of weights + the **11.52 GB PLE / n-gram table**. 3.5 bpw is 27.0 GB. The two shards, the 0.9 GB vision encoder, the binary and the tools download in parallel through `hf_xet` (adaptive parallel chunks), so the critical path is the Hugging Face CDN. Re-run Cell 1 after a disconnect: `hf_hub_download` resumes completed files. **Do not delete `/content/models`** between retries.
 
 ### "CUDA driver version is insufficient" / the prebuilt fails
 
@@ -24,11 +24,11 @@ The notebook checks the prebuilt with `--version` and `--list-devices` before us
 
 ### Out of memory at launch
 
-The planner reads the real GGUF tensor sizes, subtracts the PLE table and the CPU-resident token embedding, then estimates **GPU weights + vision + MTP + working space + KV cache**. It walks a short ladder (98,304 → 65,536 → 49,152 …) and keeps the largest window that fits. On a free T4:
+The planner reads the real GGUF tensor sizes, subtracts the PLE table and the CPU-resident token embedding, then estimates **GPU weights + vision + MTP + working space + KV cache**. It walks a granular ladder (… → 114,688 → 98,304 → 81,920 → 65,536 …) and keeps the largest window that fits. On a free T4:
 
-* **2.6 bpw is the only quant that fits with vision.** Expect roughly **65,536 tokens** with vision on the GPU and MTP on a stock 15,109 MiB T4; 98,304 fits only if the runtime reports extra free VRAM.
+* **2.6 bpw is the only quant that fits with vision.** Expect roughly **98,304 tokens** with vision on the GPU and MTP on a clean stock 15,109 MiB T4 (Max first probes 114,688 and keeps it only if it loads with headroom; selecting 196,608 explicitly tries that first).
 * **3.5 bpw does not fit a 16 GB T4** even text-only at a useful context. With `AUTO_FIT` on (default), Cell 1 switches to 2.6 bpw and says so. If you force 3.5 bpw with `AUTO_FIT` off, Cell 2 stops with a clear message instead of pretending it will work.
-* If 64K still OOMs, set **Context window → 49,152** or **32,768**, and **KV cache → q4_0**. q4_0 roughly halves the KV cost at a small quality cost.
+* If ~98K still OOMs, set **Context window → 65,536** or **32,768**, and **KV cache → q4_0**. q4_0 roughly halves the KV cost at a small quality cost.
 * Close other GPU notebooks in the same Colab account. A stale `llama-server` is killed at startup.
 
 ### Vision test fails
@@ -37,7 +37,7 @@ The notebook retries with the image encoder on the **CPU**, then **text-only**. 
 
 ### Public link does not open
 
-Cloudflare quick tunnels are best-effort. The in-notebook chat always works through Colab's private proxy. Wait 30 s and refresh; the keep-alive loop reconnects a dropped tunnel and prints the new address. Some corporate networks block `trycloudflare.com`.
+Cloudflare quick-tunnel DNS provisioning can lag several minutes (sometimes 20+ minutes): cloudflared may be connected locally while the public hostname still returns NXDOMAIN. Cell 2 checks DNS through DNS-over-HTTPS and verifies the public HTTPS `/health` endpoint before showing a link, keeps the tunnel alive while waiting, and only restarts it on a real failure. If a displayed link stops opening, wait a minute and refresh; if it stays down, the keep-alive loop reconnects and prints a new address. Re-running Cell 2 also creates a new address; the old one dies. Some corporate networks block `trycloudflare.com`.
 
 ### Web tools return nothing
 
@@ -45,7 +45,7 @@ Parallel needs no key but is rate-limited; Exa's free tier is rate-limited; Duck
 
 ### Context is lower than the 1,048,576 native window
 
-The 1M figure is the **trained** limit, not what a 16 GB T4 can hold. The model card's T4 measurement is **224K tokens, text-only, without MTP**. Vision (0.9 GB) and MTP (0.49 GB) each take VRAM away from the KV cache, so the default combination lands at **65,536** on a stock T4 (131,072 if you move vision to the CPU or turn MTP off). The notebook prints the window it actually got, the KV precision, vision placement and MTP state. A 24 GB L4 or 40 GB A100 goes much further.
+The 1M figure is the **trained** limit, not what a 16 GB T4 can hold. The model card's T4 measurement is **224K tokens, text-only, without MTP**. Vision (0.9 GB) and MTP (0.49 GB) each take VRAM away from the KV cache, so the default combination lands at **98,304** on a clean stock T4 (163,840 if you move vision to the CPU or go text-only with MTP; 229,376–262,144 text-only without MTP, depending on free VRAM). The notebook prints the window it actually got, the KV precision, vision placement and MTP state. A 24 GB L4 or 40 GB A100 goes much further.
 
 ### "reasoning_effort=max" gives HTTP 400
 
@@ -59,7 +59,7 @@ The template's two conflict branches (`enable_thinking` vs `reasoning_effort`) a
 
 ### MTP is off, or generation is slower than expected
 
-If the installed b13045 build lacks `--spec-type`, Cell 2 prints a note and turns MTP off before loading. If MTP causes a load failure, it is disabled automatically and the model restarts without it. 2.6 bpw on a T4 is roughly **50 tok/s without MTP and 59 tok/s with MTP** for generation; prompt processing is roughly **975 tok/s**. The first launch is slower while the T4 JITs the CUDA kernels once.
+If the installed b13045 build lacks `--spec-type`, Cell 2 prints a note and turns MTP off before loading. If MTP causes a load failure, it is disabled automatically and the model restarts without it. 2.6 bpw on a T4 is roughly **50 tok/s without MTP and 59 tok/s with MTP** for generation; prompt processing is roughly **975 tok/s**. The first launch is slower while the T4 JITs the CUDA kernels once. The card's prompt-processing number was measured with the PLE table held in RAM (`--lazy-mode off`, ~12 GB RAM); this notebook keeps `--lazy-mode on` for Colab's ~12 GB, so long-prompt processing is slower at first and improves as pages cache.
 
 ### Crush says it cannot reach the model
 
@@ -90,4 +90,4 @@ The 2.6 bpw download needs ~24 GB plus ~8 GB of working room. Delete old files i
 !rm -rf /content/llama.cpp/build /content/llama-prebuilt-b13045 /content/llama-cudart-b13045
 ```
 
-Then re-run Cell 1. **Keep `/content/models`** to avoid re-downloading 23 GB.
+Then re-run Cell 1. **Keep `/content/models`** to avoid re-downloading 23 GB. To force only the source-build stamp to be rebuilt: `!rm -f /content/llama.cpp/build/qwen4_ora_build_stamp.txt`.

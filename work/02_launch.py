@@ -8,11 +8,10 @@ WEB_SEARCH = "Parallel · free, no key needed (default)" #@param ["Parallel · f
 AUTO_FALLBACK = True #@param {type:"boolean"}
 PARALLEL_API_KEY = "VtYAbqEv6_sOvxUtcGeHI28jHmIpGuxM_talrLr6" #@param {type:"string"}
 EXA_API_KEY = "29334ebe-08ca-4c98-8b57-af84986d1464" #@param {type:"string"}
-PUBLIC_LINK = "Cloudflare · no account, new link each run (default)" #@param ["Cloudflare · no account, new link each run (default)", "Off · private Colab link only"]
-SHOW_INLINE = True #@param {type:"boolean"}
+PUBLIC_LINK = "Cloudflare · no account, new link each run (default)" #@param ["Cloudflare · no account, new link each run (default)", "Off · no public link"]
 # CONTEXT_WINDOW: "Max" = the biggest window that physically fits this GPU with the features selected above.
 #   Qwen4 has a native 1,048,576-token window, but only every 4th of its 40 layers keeps a full KV cache.
-#   The real cost is ~14 kB/token at q8_0 (main KV + DSA indexer + the MTP layer). The analytic planner
+#   The real cost is ~15 kB/token at q8_0 (main KV + DSA indexer + the MTP layer). The analytic planner
 #   reads the real GGUF sizes, subtracts weights + vision + MTP + working space, then walks the ladder down.
 # KV_CACHE: the chat memory (KV cache). q8_0 is the model card's choice and almost lossless; f16 needs twice
 #   the memory; q4_0 roughly halves it and buys context at a small quality cost.
@@ -20,12 +19,11 @@ SHOW_INLINE = True #@param {type:"boolean"}
 #   Max = xhigh, no token cap; High/Low also get a hard llama.cpp thinking budget. The reasoning panel in the UI
 #   shows the thinking as it happens, and "preserve_thinking" keeps earlier reasoning in the history.
 # MTP: loads the model's built-in NextN head and uses --spec-type draft-mtp. +18-36% tok/s for ~0.5 GB VRAM;
-#   turn it off only if you need the last few thousand tokens of context on a full GPU.
+#   turn it off to trade ~0.5 GB VRAM (plus that layer's KV cache) for a larger window.
 # AUTO_FALLBACK: if the chosen search service is down or rate-limited, the other free ones are tried automatically.
 # API keys are hardcoded above (source of truth). Colab secrets named PARALLEL_API_KEY / EXA_API_KEY are only
 #   used if the field above is emptied. A Parallel key raises limits and adds a deep "research" tool.
 # PUBLIC_LINK: anyone with the link can use your session. Cloudflare needs no account; the address changes each run.
-# SHOW_INLINE: also shows the chat right here in the notebook (private, always works).
 
 # ---------------- advanced (rarely needed) ----------------
 MAX_TOKENS = 131072        # Qwen4 model card: up to 131,072 final-answer tokens (the server caps it to the window)
@@ -38,7 +36,7 @@ PRESENCE_PENALTY = 0.0         # non-thinking mode uses 1.5 (set automatically b
 USE_BUNDLED_TEMPLATE = False   # Qwen4 ships its own tool-capable + reasoning template inside the GGUF
 KEEP_TOKENS      = 1024        # when a chat outgrows the window, the first N tokens (system prompt + tools) are never dropped
 MIN_FREE_MIB     = 300         # GPU memory that must stay free after loading, so long chats never crash later
-PLAN_FREE_MIB    = 300         # what the context planner reserves (extra headroom over the post-load check)
+PLAN_FREE_MIB    = 150         # planner reserve only; the post-load MIN_FREE_MIB check is the real guard
 MAX_SERVER_RESTARTS = 5
 # -----------------------------------------------------------
 import os, re, sys, json, time, datetime, subprocess, shutil, socket, threading
@@ -49,16 +47,16 @@ PROFILE = dict(
     NAME="Qwen4-35B-A3B-Ora",
     N_LAYER=40, N_KV_HEAD=2, HEAD_DIM=256,           # hybrid: only 1 layer in 4 keeps a full KV cache
     FULL_ATTN_INTERVAL=4,                            # 10 full-attention layers x 2 KV heads x 256 dims
-    INDEXER_KIB=0.17,                                # DSA indexer cache per full-attention layer, per token
+    INDEXER_KIB=0.266,                               # indexer/token/layer at q8_0: (128 raw + 128 pooled) elems x 34/32 B = 272 B
     YARN_BASE=0,                                     # native 1,048,576 window - no YaRN needed
-    CTX_LADDER=[1048576, 524288, 262144, 196608, 131072, 98304, 65536, 49152, 32768, 16384, 8192, 4096],
+    CTX_LADDER=[1048576, 524288, 262144, 229376, 196608, 163840, 131072, 114688, 98304, 81920, 65536, 57344, 49152, 40960, 32768, 16384, 8192, 4096],  # granular steps: no 33% cliff between windows
     KV_AUTO_ORDER=["f16", "q8_0", "q4_0"],           # best precision first at a given context; Max still means the biggest window
     OVERHEAD_MIB=900,                                # CUDA context + compute buffers (248K vocabulary, MoE, qwen4exp graph)
     VISION_MIB=1100,                                 # image encoder weights (~0.9 GB) + its compute buffer
-    MTP_MIB=500,                                     # NextN head weights (~0.49 GB) + its small cache
+    MTP_MIB=500,                                     # NextN head working space when MTP is on (its weights are measured separately in mtp_mib)
     CONTEXT_SHIFT=False,                             # hybrid/recurrent models cannot shift their context
     NATIVE_REASONING=True,                           # Qwen4 thinks natively: use its reasoning_effort template variable
-    CONFIG="/content/qwen4_config.json",
+    CONFIG="/content/qwen4_ora_config.json",
     TEMPLATE_STYLE="native", DEFAULT_SYSTEM="",
     IDENTITY="You are Qwen4-35B-A3B-Ora (Ora Computing's GGUF of Qwen's Qwen4-35B-A3B, run by llama.cpp on a Colab GPU), a highly capable multimodal assistant with a large context window. You can read images, use web tools and think carefully before answering. Today's date is {today}.",
 )
@@ -258,7 +256,7 @@ def read_gguf_meta(path, want_prefixes=("general.", "tokenizer.chat_template"), 
         t = struct.unpack_from("<I", buf, pos)[0]
         pos += 4
         keep = key.startswith(want_prefixes) or key.endswith((".block_count", ".context_length",
-               ".head_count_kv", ".head_count", ".embedding_length", ".key_length"))
+               ".head_count_kv", ".head_count", ".embedding_length", ".key_length", ".nextn_predict_layers"))
         if keep and t in _SCALARS:
             out[key] = struct.unpack_from(_SCALARS[t], buf, pos)[0]
             pos += struct.calcsize(_SCALARS[t])
@@ -291,7 +289,8 @@ KV_BYTES_PER_ELEM = {"f16": 2.0, "q8_0": 34 / 32, "q4_0": 18 / 32}   # ggml bloc
 def kv_mib(ctx, kv, n_layer, n_kv_head, head_dim, indexer_kib=0.0):
     """KV footprint in MiB. `n_layer` is the number of full-attention layers, and the caller adds
     one more when MTP is on (the NextN layer has its own cache). The DSA indexer stores a raw
-    128-dim key plus a pooled row per token on each of those layers; ~0.17 KiB/token/layer at q8_0."""
+    128-dim raw key plus a pooled row per token on each of those layers; the cache physically
+    stores both rows side by side (256 elems/token/layer), i.e. 0.266 KiB/token/layer at q8_0."""
     bpe = KV_BYTES_PER_ELEM[kv]
     main = 2 * n_layer * n_kv_head * head_dim * bpe * ctx / 1048576
     idx  = indexer_kib * n_layer * ctx * (bpe / KV_BYTES_PER_ELEM["q8_0"]) / 1024
@@ -761,7 +760,7 @@ Settings come from environment variables set by the notebook:
   WEB_DEADLINE       hard limit in seconds for one tool call (default 80)
 Only JSON-RPC goes to stdout; diagnostics go to stderr.
 """
-import json, os, re, sys, time, html, threading, urllib.request, urllib.error
+import json, os, re, sys, time, html, threading, socket, ipaddress, urllib.request, urllib.error, urllib.parse
 
 BACKEND = os.environ.get("WEB_BACKEND", "parallel").strip().lower() or "parallel"
 PARALLEL_KEY = os.environ.get("PARALLEL_API_KEY", "").strip()
@@ -958,9 +957,37 @@ def ddg_search(a, timeout):
     return "\n\n".join(out)
 
 
+def _check_public_url(url):
+    """Refuse non-public fetch targets: localhost, LAN and cloud-metadata addresses are
+    never legitimate search results, and a prompt-injected page must not steer this tool
+    at them. Best-effort: the name is resolved again when connecting."""
+    host = (urllib.parse.urlparse(url).hostname or "").strip().lower()
+    if not host or host == "localhost" or host.endswith((".local", ".internal", ".lan", ".home")):
+        raise RuntimeError(f"blocked non-public host: {host or url}")
+    try:
+        infos = socket.getaddrinfo(host, None, proto=socket.IPPROTO_TCP)
+    except OSError as e:
+        raise RuntimeError(f"cannot resolve {host}: {e}")
+    for info in infos:
+        ip = ipaddress.ip_address(info[4][0])
+        if not ip.is_global:
+            raise RuntimeError(f"blocked non-public address {ip} for {host}")
+    return url
+
+
+class _CheckedRedirect(urllib.request.HTTPRedirectHandler):
+    def redirect_request(self, req, fp, code, msg, headers, newurl):
+        _check_public_url(newurl)
+        return super().redirect_request(req, fp, code, msg, headers, newurl)
+
+
+_OPENER = urllib.request.build_opener(_CheckedRedirect())
+
+
 def _download(url, timeout):
+    _check_public_url(url)   # also re-checked on every redirect by _CheckedRedirect
     req = urllib.request.Request(url, headers={"User-Agent": UA, "Accept": "text/html,*/*;q=0.8"})
-    with urllib.request.urlopen(req, timeout=timeout) as r:
+    with _OPENER.open(req, timeout=timeout) as r:
         raw = r.read(3_000_000)
         cs = r.headers.get_content_charset() or "utf-8"
         ctype = (r.headers.get("Content-Type") or "").lower()
@@ -1268,16 +1295,20 @@ if not os.path.exists(CONFIG):
 with open(CONFIG) as _f:
     cfg = json.load(_f)
 BIN, MODEL_PATH, CF, QUANT = cfg["bin"], cfg["model"], cfg["cloudflared"], cfg["quant"]
+if cfg.get("repo") != "oracomputing/Qwen4-35B-A3B-Ora-GGUF" or QUANT not in ("2.6bpw", "3.5bpw") or "Ora-" not in os.path.basename(MODEL_PATH):
+    raise RuntimeError(f"This config belongs to another notebook (repo={cfg.get('repo')!r}, quant={QUANT!r}, model={os.path.basename(MODEL_PATH)!r}). Run this notebook's Cell 1 first.")
 LD_PATH = cfg.get("ld_library_path", "")
 if LD_PATH:
     os.environ["LD_LIBRARY_PATH"] = LD_PATH + (":" + os.environ["LD_LIBRARY_PATH"]
                                                if os.environ.get("LD_LIBRARY_PATH") else "")
-for _p in (BIN, MODEL_PATH):
+for _p in dict.fromkeys([BIN, MODEL_PATH] + list(cfg.get("parts") or [])):
     if not os.path.exists(_p):
         raise RuntimeError(f"Missing {_p}. Run Cell 1 again.")
 if LINK_MODE == "cloudflare" and not os.path.exists(CF):
     LINK_MODE = "off"
-    print("\u26a0\ufe0f cloudflared is missing - continuing with the private in-notebook chat only. "
+if LINK_MODE == "cloudflare" and not os.path.exists(CF):
+    LINK_MODE = "off"
+    print("\u26a0\ufe0f cloudflared is missing - continuing without a public link. "
           "Re-run Cell 1 (or set PUBLIC_LINK to Off) to silence this.")
 
 PKEY = secret("PARALLEL_API_KEY", PARALLEL_API_KEY) if WEB_BACKEND != "off" else ""
@@ -1293,10 +1324,21 @@ N_LAYER, N_KV_HEAD, HEAD_DIM, CTX_TRAIN = model_dims(META, PROFILE)
 N_LAYER_ALL = N_LAYER
 if PROFILE.get("FULL_ATTN_INTERVAL"):           # hybrid model: only every Nth layer keeps a full KV cache
     N_LAYER = max(1, N_LAYER // PROFILE["FULL_ATTN_INTERVAL"])
+NEXTN_LAYERS = 1                                # MTP/NextN blocks, read from the GGUF header below
+_nextn = META.get(f"{META.get('general.architecture', '')}.nextn_predict_layers")
+if _nextn is not None:
+    try:
+        NEXTN_LAYERS = max(0, int(_nextn))
+    except (TypeError, ValueError):
+        NEXTN_LAYERS = 1
 MTP_ON = bool(globals().get("MTP", True))
 # The NextN/MTP layer is a full-attention block with its own small cache; it is added to the
 # planner's dimensions inside launch_best_once(), where MTP can still be turned off by a fallback.
-MODEL_MIB = float(cfg.get("gpu_mib") or cfg.get("nonple_mib") or (os.path.getsize(MODEL_PATH) / MiB))
+TRUNK_MIB = float(cfg.get("gpu_mib") or cfg.get("nonple_mib") or (os.path.getsize(MODEL_PATH) / MiB))   # PLE table stays on SSD
+MTP_MIB = float(cfg.get("mtp_mib") or 0)        # NextN/MTP head weights (loaded only while MTP is on)
+def model_mib():
+    """GPU-resident weights: trunk + the MTP head only while MTP speculative decoding is on."""
+    return TRUNK_MIB + (MTP_MIB if MTP_ON else 0.0)
 PLE_GB = float(cfg.get("ple_gb") or 0)
 ALIAS = f"{PROFILE['NAME']}-{QUANT}"
 
@@ -1317,12 +1359,21 @@ _TMPL_THINK_ON_RAISE = "{{- raise_exception('Conflicting thinking settings: enab
 _TMPL_THINK_OFF_RAISE = "{{- raise_exception('Conflicting thinking settings: enable_thinking=false with reasoning_effort=' ~ reasoning_effort ~ '.') -}}"
 
 def sanitize_native_template(t):
-    """Rewrite only the two conflict branches; every other line of the model template is untouched."""
-    if _TMPL_THINK_ON_RAISE not in t or _TMPL_THINK_OFF_RAISE not in t:
-        return None
-    t = t.replace(_TMPL_THINK_ON_RAISE, "{%- set reasoning_effort = 'high' -%}")
-    t = t.replace(_TMPL_THINK_OFF_RAISE, "{%- set reasoning_effort = 'off' -%}")
-    return t
+    """Rewrite only the two conflict branches; every other line of the model template is untouched.
+
+    Exact-string match first (the shipped GGUF); if the wording ever changes upstream,
+    fall back to matching the branch shape so the patch does not silently stop applying.
+    Either branch may be rewritten on its own."""
+    out = t.replace(_TMPL_THINK_ON_RAISE, "{%- set reasoning_effort = 'high' -%}")
+    out = out.replace(_TMPL_THINK_OFF_RAISE, "{%- set reasoning_effort = 'off' -%}")
+    if "Conflicting thinking settings: enable_thinking=true" in out or "Conflicting thinking settings: enable_thinking=false" in out:
+        out, n1 = re.subn(r"\{\{- raise_exception\('Conflicting thinking settings: enable_thinking=true[^']*'\) -\}\}",
+                          "{%- set reasoning_effort = 'high' -%}", out)
+        out, n2 = re.subn(r"\{\{- raise_exception\('Conflicting thinking settings: enable_thinking=false.*?\) -\}\}",
+                          "{%- set reasoning_effort = 'off' -%}", out, flags=re.S)
+        if not (n1 or n2):
+            return None
+    return out if out != t else None
 
 def prepare_template():
     emb = META.get("tokenizer.chat_template", "") or ""
@@ -1437,6 +1488,15 @@ def learn_optional_flags():
 def pkill(name):
     subprocess.run(["pkill", "-x", name], stderr=subprocess.DEVNULL)
 
+def pkill_wait(name, timeout=5.0):
+    """Stop leftover processes and continue the moment they are gone (no fixed sleep)."""
+    pkill(name)
+    t = time.time()
+    while time.time() - t < timeout:
+        if subprocess.run(["pgrep", "-x", name], capture_output=True).returncode != 0:
+            return
+        time.sleep(0.1)
+
 def stop(proc):
     if proc is not None and proc.poll() is None:
         proc.terminate()
@@ -1459,12 +1519,12 @@ def server_command(ctx, kv):
     opt("--lazy-mode", "on")
     opt("--no-warmup")                          # a warmup would fault in rows of the PLE table for nothing
     opt("--fit", "off")                         # fit would probe a 1M-token context and OOM on a T4
-    opt("--cache-ram", 1024)
+    opt("--cache-ram", 2048)   # prompt cache for cache_prompt clients (Crush): a 98K-token KV is ~1.4 GiB
     if PROFILE.get("CONTEXT_SHIFT", True):       # hybrid/recurrent models cannot shift their context
         opt("--context-shift")
         opt("--keep", KEEP_TOKENS)
     opt("--sse-ping-interval", 10)
-    opt("--cors-origins", "*")                  # MCP tools default CORS to localhost-only; the tunnel/iframe origins differ
+    opt("--cors-origins", "*")                  # MCP tools default CORS to localhost-only; the tunnel origins differ
     if USE_TEMPLATE_FILE and TEMPLATE_OK[0]:
         opt("--chat-template-file", TEMPLATE_FILE)
     opt("--ui-config", ui_config)
@@ -1486,7 +1546,7 @@ def server_command(ctx, kv):
     if MTP_ON:
         # The MTP head is inside the same GGUF (nextn_predict_layers=1); no draft model needed.
         opt("--spec-type", "draft-mtp")
-        opt("--spec-draft-n-max", 1)
+        opt("--spec-draft-n-max", 3)   # depth 3: the single NextN head drafts autoregressively (model card value)
     y = yarn_args(ctx, PROFILE["YARN_BASE"])
     for i in range(0, len(y), 2):
         opt(y[i], y[i + 1])
@@ -1542,7 +1602,7 @@ def probe_service_start():
         return True
     return False
 
-def wait_ready(proc, timeout=300):
+def wait_ready(proc, timeout=600):   # a cold 23 GB mmap load + first CUDA JIT can take >5 min on a slow disk
     """Wait for /health, but give up as soon as the process logs an argument error.
 
     Without the early exit a single rejected flag would sit here for the full timeout while the
@@ -1602,9 +1662,10 @@ def fail_reason():
         return "kv type unsupported"
     if "flash" in log and ("not supported" in log or "requires" in log):
         return "flash-attention / KV-quantization problem"
-    if any(s in log for s in ("draft-mtp", "speculative decoding", "spec-type", "mtp")) and \
-            any(w in log for w in ("error", "failed", "not supported", "unsupported", "unknown")):
-        return "mtp error"
+    for line in log.splitlines():     # same line only: a stray "mtp" elsewhere in the log is not an MTP failure
+        if any(s in line for s in ("draft-mtp", "speculative", "spec-type", "mtp")) and \
+                any(w in line for w in ("error", "failed", "not supported", "unsupported", "unknown")):
+            return "mtp error"
     if "failed to load model" in log or "error loading model" in log:
         return "model failed to load"
     if "no space left on device" in log:
@@ -1622,8 +1683,7 @@ KV_BAD = set()   # KV precisions this GPU/build rejected (e.g. a missing FA kern
 PREMIUM_LEVELS = 4   # how many context levels get the best KV precision that fits before falling back
 # A failure that another window size cannot fix: retrying only costs another full model load.
 STOP_REASONS = ("model failed to load", "chat template error",
-                "model architecture not supported by this llama.cpp build", "vision (mmproj) error",
-                "kv type unsupported", "flash-attention / KV-quantization problem")
+                "model architecture not supported by this llama.cpp build", "vision (mmproj) error")
 
 def mem_label(kv):
     return {"q8_0": "8-bit chat memory", "q4_0": "4-bit chat memory"}.get(kv, "16-bit chat memory")
@@ -1678,6 +1738,12 @@ def try_launch(ctx, kv):
 def launch_best(target):
     """Fit with vision on GPU first, then vision on CPU, then text-only, and only then drop MTP."""
     global VISION_STATE, MTP_ON
+    if QUANT.startswith("3.5"):
+        _used0, _total = gpu_mem()
+        if _total and _total < 20000:
+            raise RuntimeError(
+                f"3.5bpw is for 24 GB+ GPUs: its ~14.0 GB of GPU weights leave no useful context on this "
+                f"{_total/1024:.1f} GiB GPU. In Cell 1 pick 2.6bpw (or leave AUTO_FIT on), run Cell 1 again, then this cell.")
     while True:
         try:
             return launch_best_once(target)
@@ -1694,7 +1760,7 @@ def launch_best(target):
             raise
 
 def launch_best_once(target):
-    dims = (N_LAYER + (1 if MTP_ON else 0), N_KV_HEAD, HEAD_DIM, PROFILE.get("INDEXER_KIB", 0.0))
+    dims = (N_LAYER + (NEXTN_LAYERS if MTP_ON else 0), N_KV_HEAD, HEAD_DIM, PROFILE.get("INDEXER_KIB", 0.0))
     used0, total = gpu_mem()
     # Subtract at most 1 GiB of "already used" memory: right after a crash the old process may still show up in
     # nvidia-smi for a moment. If something really does hog the GPU, the load fails and the next step is tried.
@@ -1704,14 +1770,25 @@ def launch_best_once(target):
                 + (PROFILE.get("MTP_MIB", 0) if MTP_ON else 0))
     good = [k for k in ("f16", "q8_0", "q4_0") if k not in KV_BAD]
     cands = [(c, kv) for c, kv in plan_candidates(
-        MODEL_MIB, avail, PROFILE["CTX_LADDER"], target, KV_PREF, dims,
+        model_mib(), avail, PROFILE["CTX_LADDER"], target, KV_PREF, dims,
         overhead, PLAN_FREE_MIB, auto_order=PROFILE.get("KV_AUTO_ORDER")) if kv in good]
+    # An explicitly chosen window (the form, not "Max") is always tried once, even when the
+    # planner predicts it will not fit: the estimate can be pessimistic, and silently launching
+    # a much smaller window than the user asked for is worse than one failed load that then
+    # falls back down the ladder.
+    if int(target) < PROFILE["CTX_LADDER"][0] and all(c != int(target) for c, _ in cands):
+        probe_kv = KV_PREF
+        if probe_kv == "auto":
+            probe_kv = "q8_0" if "q8_0" in good else (good[-1] if good else "f16")
+        elif probe_kv not in good:
+            probe_kv = good[-1] if good else "f16"
+        cands = [(int(target), probe_kv)] + cands
     if not cands:
         cands = [(PROFILE["CTX_LADDER"][-1], good[-1] if good else "f16")]
-    floor = MODEL_MIB + overhead + PLAN_FREE_MIB + kv_mib(PROFILE["CTX_LADDER"][-1], good[-1] if good else "f16", *dims)
+    floor = model_mib() + overhead + PLAN_FREE_MIB + kv_mib(PROFILE["CTX_LADDER"][-1], good[-1] if good else "f16", *dims)
     if total and floor > avail:
         raise RuntimeError(
-            f"The GPU-resident part of this model ({MODEL_MIB/1024:.1f} GiB, PLE excluded) is too large for the {avail/1024:.1f} GiB GPU: even a "
+            f"The GPU-resident part of this model ({model_mib()/1024:.1f} GiB, PLE excluded) is too large for the {avail/1024:.1f} GiB GPU: even a "
             f"{PROFILE['CTX_LADDER'][-1]:,}-token window would not fit. In Cell 1 pick a smaller quant, run Cell 1 again, then this cell.")
     # One candidate per context level: at a given window the lower-precision KV never needs less
     # memory than the better one, so retrying the same window with a different KV only burns a load.
@@ -1729,8 +1806,21 @@ def launch_best_once(target):
         # Safety net when the estimate was optimistic: the smallest window with the most compact KV
         # (cands is memory-ascending, so [-1] is that pair). Never a window larger than one already tried.
         ladder.append((min(c for c, _ in cands), good[-1] if good else "f16"))
+    # One-step probe on "Max": the overhead terms are estimates and can be off by several
+    # hundred MiB either way, so if the next size up misses the prediction by <=1024 MiB
+    # (llama.cpp --fit's own margin), try it first. If it loads with the post-load safety
+    # margin intact we keep the extra context; if it OOMs we fall straight back to the
+    # predicted best. Cost: at most one extra failed load per launch.
+    if int(target) >= PROFILE["CTX_LADDER"][0] and ladder:
+        _lad = PROFILE["CTX_LADDER"]
+        _top_ctx, _top_kv = ladder[0]
+        if _top_ctx in _lad and _lad.index(_top_ctx) > 0:
+            _probe_ctx = _lad[_lad.index(_top_ctx) - 1]
+            _need = model_mib() + kv_mib(_probe_ctx, _top_kv, *dims) + overhead + PLAN_FREE_MIB
+            if 0 < _need - avail <= 1024:
+                ladder = [(_probe_ctx, _top_kv)] + ladder
     upper = ladder[0][0] if ladder else PROFILE["CTX_LADDER"][-1]
-    print(f"   plan: up to {upper:,} tokens, model {MODEL_MIB/1024:.1f} GiB + chat memory + {overhead} MiB working space"
+    print(f"   plan: up to {upper:,} tokens, model {model_mib()/1024:.1f} GiB + chat memory + {overhead} MiB working space"
           f"{' (incl. vision on GPU)' if VISION_STATE == 'gpu' else (' (vision on CPU)' if VISION_STATE == 'cpu' else ' (text only)')}"
           f"{' + MTP' if MTP_ON else ''} on a {avail/1024:.1f} GiB GPU"
           f" ({len(ladder) or 1} load attempt(s) at most)")
@@ -1820,15 +1910,46 @@ def smoke_test(ctx):
             print(f"   \u26a0\ufe0f tool-call self-test failed: {str(e)[:200]}")
 
 # ---------------- public link ----------------
+LINK_DNS_WAIT = 1500       # seconds to wait for a slow Cloudflare quick-tunnel DNS record (do not restart!)
+LINK_HEALTH_WAIT = 180     # seconds allowed for public HTTPS /health once DNS exists and the model is ready
+LINK_POLL = 5              # seconds between verification attempts
+LINK_PROGRESS = 30         # seconds between "still waiting" progress lines
+
 def tunnel_ready():
     try:
         return LOCAL.get(f"http://127.0.0.1:{METRICS_PORT}/ready", timeout=3).status_code == 200
     except requests.RequestException:
         return False
 
+def tunnel_host(url):
+    return url.split("://", 1)[-1].split("/", 1)[0]
+
+def doh_record(host):
+    """True = public A/AAAA exists, False = DoH answered 'no record', None = DoH unreachable."""
+    for base, headers in (("https://cloudflare-dns.com/dns-query", {"accept": "application/dns-json"}),
+                          ("https://dns.google/resolve", {})):
+        replied = False
+        for rtype in ("A", "AAAA"):
+            try:
+                r = LOCAL.get(base, params={"name": host, "type": rtype}, headers=headers, timeout=8)
+                if r.status_code != 200:
+                    continue
+                j = r.json()
+            except (requests.RequestException, ValueError):
+                continue
+            if not isinstance(j, dict):
+                continue
+            replied = True
+            if j.get("Status") == 0 and any(x.get("type") in (1, 28) and x.get("data")
+                                             for x in (j.get("Answer") or [])):
+                return True
+        if replied:
+            return False            # answered authoritatively: no A/AAAA record yet
+    return None                     # both DoH endpoints failed
+
 def url_answers(url):
     try:
-        return LOCAL.get(url + "/health", timeout=8).status_code == 200   # ignore HTTP(S)_PROXY
+        return LOCAL.get(url + "/health", timeout=10).status_code == 200   # ignore HTTP(S)_PROXY
     except requests.RequestException:
         return False
 
@@ -1843,7 +1964,7 @@ def start_cloudflare():
                                   "--metrics", f"127.0.0.1:{METRICS_PORT}"],
                                  stdout=out, stderr=subprocess.STDOUT)
             out.close()                         # the child keeps its descriptor
-        except Exception as e:                  # missing/broken binary: the inline chat still works
+        except Exception as e:                  # missing/broken binary
             print(f"\u26a0\ufe0f cloudflared could not start ({str(e)[:120]}) - continuing without a public link.")
             return None, None
         url = None
@@ -1860,21 +1981,85 @@ def start_cloudflare():
                 url = found[0]
                 break
             time.sleep(1)
-        if url:
-            for _ in range(10):   # wait until the link actually answers (max 20 s)
-                if p.poll() is not None:
+        if not url:
+            print("\u26a0\ufe0f cloudflared did not issue a quick-tunnel address; retrying...")
+            stop(p)
+            time.sleep(3)
+            continue
+
+        # Cloudflare quick-tunnel DNS provisioning can lag many minutes (cloudflared#1835):
+        # /ready + the printed URL appear long before the public record resolves. Never show the
+        # link before DoH + public HTTPS /health succeed, and do NOT restart cloudflared while
+        # waiting (a restart creates a new hostname and starts the DNS wait over).
+        host = tunnel_host(url)
+        t0 = time.time()
+        next_note = t0 + LINK_PROGRESS
+        deadline = t0 + LINK_DNS_WAIT
+        dns_ok_at = None
+        dns_timeout = False
+        print(f"   \u23f3 Waiting for Cloudflare to publish {host} in public DNS "
+              "(quick-tunnel provisioning can take several minutes; tunnel kept alive)...", flush=True)
+        while True:
+            if p.poll() is not None:
+                print("\u26a0\ufe0f cloudflared exited while waiting for the link; restarting...")
+                break
+            now = time.time()
+            if not tunnel_ready():
+                if now - t0 > 90:               # still not connected to the edge after 90 s
+                    print("\u26a0\ufe0f cloudflared did not connect to the Cloudflare edge; restarting...")
                     break
-                if tunnel_ready() and url_answers(url):
+                time.sleep(LINK_POLL)
+                continue
+            if dns_ok_at is None:
+                dns_state = doh_record(host)
+                if dns_state is True:
+                    dns_ok_at = now
+                    deadline = now + LINK_HEALTH_WAIT
+                    print(f"   \u2705 Public DNS record found for {host}; checking HTTPS /health...", flush=True)
+                elif dns_state is None and url_answers(url):
+                    # DoH endpoints blocked from this network, but the public HTTPS check works
+                    print(f"   \u2705 Public link verified ({host}).", flush=True)
                     return p, url
-                time.sleep(2)
-            if p.poll() is None and tunnel_ready():
-                return p, url          # connected; the edge may just need a few more seconds
+                else:
+                    if now >= deadline:
+                        print(f"\u26a0\ufe0f {host} still has no public DNS after {LINK_DNS_WAIT // 60} min; "
+                              "restarting the tunnel...")
+                        dns_timeout = True
+                        break
+                    if now >= next_note:
+                        print(f"   \u23f3 Still waiting for public DNS for {host} "
+                              f"({int(now - t0)}s elapsed; tunnel kept alive)...", flush=True)
+                        next_note = now + LINK_PROGRESS
+                    time.sleep(LINK_POLL)
+                    continue
+            if url_answers(url):
+                print(f"   \u2705 Public link verified ({host}).", flush=True)
+                return p, url
+            if server_healthy():
+                if now >= deadline:
+                    print("\u26a0\ufe0f Public DNS exists but the HTTPS /health check still fails; "
+                          "restarting the tunnel...")
+                    break
+            else:
+                deadline = now + LINK_HEALTH_WAIT   # model still loading: do not blame the tunnel
+            time.sleep(LINK_POLL)
         stop(p)
         time.sleep(3)
+        if dns_timeout:
+            return None, None
     return None, None
 
-def link_alive(handle):
-    return handle is not None and handle.poll() is None and tunnel_ready()
+def link_alive(handle, url=None):
+    if handle is None or handle.poll() is not None or not tunnel_ready():
+        return False
+    if not url:
+        return False
+    dns_state = doh_record(tunnel_host(url))
+    if dns_state is False:
+        return False
+    if not server_healthy():
+        return True             # the model server is the problem, not the tunnel
+    return url_answers(url)
 
 def show_link(url, title):
     display(HTML(f'<div style="font-size:16px;margin:8px 0">{title} <b><a href="{url}" target="_blank">{url}</a></b></div>'))
@@ -1887,15 +2072,13 @@ def server_healthy():
 
 # ================= main =================
 def main():
-    global PORT, METRICS_PORT, SYSTEM_MSG, VISION_STATE, WEBUI_DIR, WEB_BACKEND, SHOW_INLINE
-    pkill("llama-server")
-    pkill("cloudflared")
-    time.sleep(2)
+    global PORT, METRICS_PORT, SYSTEM_MSG, VISION_STATE, WEBUI_DIR, WEB_BACKEND
+    pkill_wait("llama-server")
+    pkill_wait("cloudflared")
     PORT, METRICS_PORT = free_port(8090), free_port(20241)
     SYSTEM_MSG = build_system_message()
     WEBUI_DIR = ensure_webui(cfg)
     if not WEBUI_DIR:
-        SHOW_INLINE = False
         print("\u2139\ufe0f The chat page is unavailable, but the model API is still served at "
               f"http://127.0.0.1:{PORT}/v1 (OpenAI-compatible).")
     try:
@@ -1910,6 +2093,17 @@ def main():
         threading.Thread(target=probe_web, args=(web_env,), daemon=True).start()
     learn_optional_flags()
 
+    # The public tunnel is a pure network wait: open it while the model loads instead of after it.
+    link = {}
+    def link_job():
+        try:
+            link["handle"], link["url"] = start_cloudflare()
+        except Exception as e:                  # noqa: BLE001
+            print(f"\u26a0\ufe0f Public link setup failed: {str(e)[:160]}")
+    link_thread = threading.Thread(target=link_job, daemon=True)
+    if LINK_MODE != "off":
+        link_thread.start()
+
     print(f"\u23f3 Loading {PROFILE['NAME']} {QUANT} - target: " +
           ("the largest context that fits" if CONTEXT_WINDOW.strip().lower().startswith("max") else f"{TARGET_CONTEXT:,} tokens") + "...")
     print(f"   chat template: {TEMPLATE_NOTE}")
@@ -1923,9 +2117,10 @@ def main():
     vision_txt = {"gpu": "GPU", "cpu": "CPU (slower encode)", "off": "OFF"}[VISION_STATE]
     mtp_txt = "ON (draft-mtp)" if MTP_ON else "off"
     print(f"\n\u2705 Model ready  |  model: {QUANT}  |  context: {CTX:,} tokens ({mem_label(KV)}{yarn})  |  reasoning: {think_txt}")
-    print(f"   vision: {vision_txt}  |  MTP: {mtp_txt}  |  GPU weights: {MODEL_MIB/1024:.1f} GiB")
+    print(f"   vision: {vision_txt}  |  MTP: {mtp_txt}  |  GPU weights: {model_mib()/1024:.1f} GiB")
     if PLE_GB >= 1:
-        print(f"   PLE table: {PLE_GB:.1f} GB on SSD, read lazily (mmap); the token embedding stays in system RAM")
+        _ple_file = os.path.basename(cfg["parts"][1]) if len(cfg.get("parts") or []) > 1 else "shard 2"
+        print(f"   PLE table: {PLE_GB:.1f} GB on SSD ({_ple_file}), read lazily (mmap); the token embedding stays in system RAM")
     if QUANT.startswith("3.5") and (VISION_STATE != "gpu" or CTX < 32768):
         print("   \u2139\ufe0f 3.5bpw is at the edge of a 16 GB T4. For the full experience use an L4/A100, "
               "or switch to 2.6bpw in Cell 1.")
@@ -1959,26 +2154,18 @@ def main():
 
     tunnel, public_url = None, None
     try:
-        from google.colab import output
-        # Colab's private new-tab links (*.prod.colab.dev) return 404 in modern browsers,
-        # so only the in-notebook view is shown; use the public link for a full tab.
-        if SHOW_INLINE:
-            print("\U0001F4AC Chat inside the notebook (private, only you):")
-            try:
-                output.serve_kernel_port_as_iframe(PORT, height=850)
-            except Exception as e:              # an iframe failure must not take the server down
-                print(f"\u26a0\ufe0f The inline view could not be shown ({str(e)[:100]}). "
-                      "Use the public link below, or open the Colab port tab.")
         if LINK_MODE != "off":
-            print(f"\u23f3 Opening the public link ({LINK_MODE})...")
-            tunnel, public_url = start_cloudflare()
+            if link_thread.is_alive():
+                print(f"\u23f3 Waiting for the public link ({LINK_MODE})...")
+            link_thread.join()
+            tunnel, public_url = link.get("handle"), link.get("url")
             if public_url:
                 show_link(public_url, "\U0001F30D Public link:")
                 print(f"   OpenAI-compatible API: {public_url}/v1")
                 print(f"   Crush on your PC:      crush-colab model add {public_url}")
-                print("   (If it says it can't be reached, wait 30 s and refresh, or open it in an incognito window.)")
+                print("   (Verified reachable before being shown; if it stops working, Cell 2 reconnects automatically.)")
             else:
-                print("\u26a0\ufe0f The public link didn't start yet - it keeps retrying below. The chat above works meanwhile.")
+                print("\u26a0\ufe0f The public link is not ready yet - it keeps retrying below.")
 
         print("\nHow to use: open a link \u2192 type your message. Long text/code (1,000+ lines) is fine: paste it or attach the file.")
         if WEB_BACKEND != "off":
@@ -1989,7 +2176,7 @@ def main():
         # is printed diagnostics, so they must not delay first token or the public link.
         threading.Thread(target=smoke_test, args=(CTX,), daemon=True).start()
 
-        start, last_report = time.time(), 0
+        start, last_report, recovered_at = time.time(), 0, time.time()
         server_restarts = tunnel_restarts = bad_ticks = bad_health = 0
         while True:
             time.sleep(20)
@@ -1998,6 +2185,8 @@ def main():
             crashed = server.poll() is not None
             if not crashed:
                 bad_health = 0 if server_healthy() else bad_health + 1
+                if server_restarts and time.time() - recovered_at > 600:
+                    server_restarts = 0          # healthy for 10 min: forgive earlier crashes
             hung = bad_health >= 6                   # ~2 minutes without a single /health answer
             if crashed or hung:
                 # KeyError: the thread had already died - the handle pointed at a dead process.
@@ -2018,6 +2207,7 @@ def main():
                 try:
                     server, CTX, KV = launch_best(target)
                     bad_health = 0
+                    recovered_at = time.time()
                     print("\u2705 Model server is back. Your chats are kept in your browser; just resend the last message.")
                 except RuntimeError as e:
                     print(f"\u274c {e}")
@@ -2027,8 +2217,11 @@ def main():
 
             # 2) public link
             if LINK_MODE != "off":
-                bad_ticks = 0 if link_alive(tunnel) else bad_ticks + 1
-                if tunnel is None or bad_ticks >= 3:
+                proc_dead = tunnel is None or tunnel.poll() is not None
+                public_ok = (not proc_dead and link_alive(tunnel, public_url)
+                             and (not public_url or bad_health > 0 or url_answers(public_url)))
+                bad_ticks = 0 if public_ok else bad_ticks + 1
+                if proc_dead or bad_ticks >= 3:
                     tunnel_restarts += 1
                     print(f"\u26a0\ufe0f Public link dropped - reconnecting (#{tunnel_restarts})...")
                     stop(tunnel)
@@ -2037,9 +2230,12 @@ def main():
                     if new_url and new_url != public_url:
                         public_url = new_url
                         show_link(public_url, "\U0001F30D NEW public link (the old one no longer works):")
+                        print(f"   OpenAI-compatible API: {public_url}/v1")
                         print(f"   Crush on your PC:      crush-colab model add {public_url}")
                     elif new_url:
                         print("\u2705 Public link reconnected (same address).")
+                    else:
+                        print("\u26a0\ufe0f Public link still unavailable - it keeps retrying below.")
 
             # 3) heartbeat every 10 min
             mins = int((time.time() - start) // 60)

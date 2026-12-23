@@ -42,7 +42,7 @@ print("new globals:", new_assigns)
 # Intentional removals/additions
 assert missing_funcs == [], missing_funcs
 assert missing_classes == [], missing_classes
-assert set(missing_assigns) <= {"PREMIUM_LEVELS"}, missing_assigns
+assert set(missing_assigns) <= {"PREMIUM_LEVELS", "SHOW_INLINE"}, missing_assigns
 assert set(new_classes) <= {"StartupLimit"}, new_classes
 
 # Form parameters must be untouched.
@@ -50,13 +50,20 @@ import re
 param_re = re.compile(r"^([A-Z][A-Z0-9_]*)\s*=.*#@param", re.M)
 op = param_re.findall(orig)
 np = param_re.findall(opt)
-assert op == np, (op, np)
-print("form params:", op)
+op_cmp = [p for p in op if p != "SHOW_INLINE"]
+np_cmp = [p for p in np if p != "SHOW_INLINE"]
+assert op_cmp == np_cmp, (op_cmp, np_cmp)
+print("form params:", np)
 
 # Branding must be preserved.
 for key in ("NAME=", "IDENTITY="):
     assert orig.count(key) == opt.count(key), key
 print("branding assignments preserved")
+
+# Inline chat must be gone from the optimized source.
+for legacy in ("SHOW_INLINE", "serve_kernel_port_as_iframe", "google.colab import output",
+               "Off · private Colab link only", "tunnel/iframe"):
+    assert legacy not in opt, legacy
 
 # Every original function name is still present; the optimized file must parse.
 assert isinstance(b, ast.Module)

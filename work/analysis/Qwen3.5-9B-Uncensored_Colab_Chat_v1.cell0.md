@@ -3,7 +3,7 @@
 **How to use**
 1. **Runtime → Change runtime type → T4 GPU** (preselected if you opened this file in Colab).
 2. **Cell 1** — pick the model size (default **Q8_0**) and run it. It mounts Google Drive (optional build cache) and fetches the official prebuilt llama.cpp CUDA release (~15 s, **nothing is compiled**) while the pre-quantized GGUF **plus the vision encoder** (`mmproj`, ~0.9 GB) download *at the same time* (~2 min the first time; re-running is seconds). No conversion needed.
-3. **Cell 2** — keep the defaults (**Max** context, **Max** reasoning, **Parallel** web search, **vision on**) or change them, then run it. It shows the chat right in the notebook, plus a private link and a **public link**.
+3. **Cell 2** — keep the defaults (**Max** context, **Max** reasoning, **Parallel** web search, **vision on**) or change them, then run it. It starts a **public link** and waits until the link is verified reachable before showing it.
 4. **Keep this tab open and leave Cell 2 running.** It watches the model server and the link and repairs them automatically.
 
 **What makes this model different (and how the notebook handles it)**
@@ -15,6 +15,6 @@
 - **No context shifting:** hybrid models cannot drop their oldest turns to make room. If a chat truly fills the window it stops with a “context full” message — start a new chat. With 262K that is rare. Replies are capped at **81,920 tokens** (Qwen's own ceiling for the hardest problems; `MAX_TOKENS` in the advanced block, `-1` = unlimited).
 - **Not used:** the model's multi-token-prediction (MTP) head (llama.cpp does not use it here).
 - **About the model:** Qwen3.5-9B (Alibaba) with refusals removed by HauhauCS (“Aggressive” variant, Apache-2.0). It may still append a short disclaimer — that comes from the base model's training. Use responsibly and only where that is allowed.
-- **Public link:** a **Cloudflare** link (no account, new address each run). The chat inside the notebook always works too.
+- **Public link:** a **Cloudflare** link (no account, new address each run). Cell 2 verifies the public DNS record via DNS-over-HTTPS and checks HTTPS `/health` before showing the link; Cloudflare quick-tunnel provisioning can take several minutes, and Cell 2 keeps the tunnel alive while waiting instead of restarting it.
 - **Long input:** 1,000+ lines of text or code is fine — paste it or attach the file.
 - Chats are stored in your browser tab. If the public link changes, it's a new origin, so export chats you care about from the UI settings.

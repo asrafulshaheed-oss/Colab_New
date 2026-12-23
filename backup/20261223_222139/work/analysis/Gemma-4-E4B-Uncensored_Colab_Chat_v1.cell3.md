@@ -1,0 +1,19 @@
+## Troubleshooting
+
+- **“the image encoder failed” / “encoder on the CPU”** → Cell 2 handled it for you. CPU encoding works but takes tens of seconds per image. A smaller context or the Q5/Q4 quants free GPU memory; then re-run Cell 2.
+- **Images are ignored** → check that Cell 1 printed “Vision: mmproj-…” (tick *DOWNLOAD_VISION* and re-run Cell 1 if not) and that Cell 2 printed “the model sees images”.
+- **Audio does nothing** → audio input through llama.cpp's chat UI depends on the build and is experimental; Cell 2 prints the input types the server accepts (look for “audio”). Speech clips are limited to 30 s by the model.
+- **I see raw `<|channel>thought` text** → that means this llama.cpp build did not split the thinking out of the reply; the answer is after `<channel|>`. Pick **Off** in Cell 2 to switch thinking off.
+- **The model thinks for a very long time** → that is the Max reasoning mode; pick **High** or **Medium** in Cell 2 for a hard budget, or press stop. Google also notes a “low thinking” system instruction cuts thinking tokens by ~20%.
+- **“context full”** → sliding-window models cannot shift their context; start a new chat.
+- **Context is lower than you picked** → that is the most your GPU can hold with the encoder loaded; Cell 2 tells you what it used. A smaller quant or *VISION* off leaves more room.
+- **Tool calls look odd** → this notebook uses the model's own template and llama.cpp's Gemma 4 tool parser; if Cell 2 ever prints a template warning, please send me that line.
+- **Chat stops after a web search / long answer** → v2 fixes the usual causes: web results are capped to a fraction of the context window, every web call is bounded to 80 s (so the answer always comes back before a proxy times out), the first 1,024 tokens (system prompt + tools) are never dropped when a long chat outgrows the window, and the chat UI may now take up to 100 agent steps. If it still happens, open `/content/llama-server.log` (the last lines say why) and use the **Allow tool calls** switch to see whether a tool is being blocked.
+- **Web search says rate-limited / failed** → it falls back automatically (Parallel → DuckDuckGo → Exa). For heavy use, add a free key from platform.parallel.ai as a secret named `PARALLEL_API_KEY`.
+- **Tool prompts keep appearing / never appear** → use the **Allow tool calls: ON / OFF** switch inside the chat box, right after the + button. On (green) = web tools run without asking; Off = every web tool call asks first. The choice is saved in your browser. If the switch is missing, hard-refresh once (Ctrl+Shift+R / Cmd+Shift+R).
+- **“this llama.cpp build does not know --xyz”** → harmless: Cell 2 drops optional flags a build does not understand and carries on.
+- **Public link doesn't open** → wait ~30 s and refresh. Cloudflare quick tunnels take a moment to propagate. The link changes every run; the monitoring loop reconnects it and prints the new address if it drops.
+- **“q8_0 / 4-bit chat memory”** → that is the conversation cache (KV cache), not the model. The model quant is shown as `model:`.
+- **Colab disconnects** → free Colab stops idle or long sessions (usually after a few hours). Re-run Cell 1 (fast: the prebuilt llama.cpp is a ~15 s download, the GGUF is reused, and a Drive cache of a compiled server is used when one exists) and then Cell 2.
+- **Download or build failed** → just run Cell 1 again; finished parts are reused. If the prebuilt llama.cpp cannot run on the machine, Cell 1 says so once and compiles from source automatically — nothing to change.
+- **Logs** → `/content/build.log`, `/content/llama-server.log`, `/content/tunnel.log` (and for Cyber-Quack `/content/convert.log`, `/content/quantize.log`).

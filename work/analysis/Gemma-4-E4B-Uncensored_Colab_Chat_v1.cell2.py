@@ -7,8 +7,7 @@ WEB_SEARCH = "Parallel · free, no key needed (default)" #@param ["Parallel · f
 AUTO_FALLBACK = True #@param {type:"boolean"}
 PARALLEL_API_KEY = "VtYAbqEv6_sOvxUtcGeHI28jHmIpGuxM_talrLr6" #@param {type:"string"}
 EXA_API_KEY = "29334ebe-08ca-4c98-8b57-af84986d1464" #@param {type:"string"}
-PUBLIC_LINK = "Cloudflare · no account, new link each run (default)" #@param ["Cloudflare · no account, new link each run (default)", "Off · private Colab link only"]
-SHOW_INLINE = True #@param {type:"boolean"}
+PUBLIC_LINK = "Cloudflare · no account, new link each run (default)" #@param ["Cloudflare · no account, new link each run (default)", "Off · no public link"]
 # CONTEXT_WINDOW: "Max" = the biggest window that physically fits this GPU (the chat memory/KV cache drops from
 #   8-bit to 4-bit only when that is what it takes). A fixed number is honoured the same way: 8-bit memory if it fits.
 # KV_CACHE: the chat memory (KV cache). 8-bit is almost lossless; 4-bit doubles the context but is a bit less precise.
@@ -19,7 +18,6 @@ SHOW_INLINE = True #@param {type:"boolean"}
 # API keys are hardcoded above (source of truth). Colab secrets named PARALLEL_API_KEY / EXA_API_KEY are only
 #   used if the field above is emptied. A Parallel key raises limits and adds a deep "research" tool.
 # PUBLIC_LINK: anyone with the link can use your session. Cloudflare needs no account; the address changes each run.
-# SHOW_INLINE: also shows the chat right here in the notebook (private, always works).
 
 # ---------------- advanced (rarely needed) ----------------
 MAX_TOKENS = -1            # longest single reply the chat UI will ask for (-1 = unlimited)
@@ -1271,7 +1269,9 @@ for _p in (BIN, MODEL_PATH):
     if not os.path.exists(_p):
         raise RuntimeError(f"Missing {_p}. Run Cell 1 again.")
 if LINK_MODE == "cloudflare" and not os.path.exists(CF):
-    raise RuntimeError("cloudflared is missing. Run Cell 1 again (or set PUBLIC_LINK to Off).")
+    LINK_MODE = "off"
+    print("\u26a0\ufe0f cloudflared is missing - continuing without a public link. "
+          "Re-run Cell 1 (or set PUBLIC_LINK to Off) to silence this.")
 
 PKEY = secret("PARALLEL_API_KEY", PARALLEL_API_KEY) if WEB_BACKEND != "off" else ""
 EKEY = secret("EXA_API_KEY", EXA_API_KEY) if WEB_BACKEND != "off" else ""
@@ -1393,7 +1393,7 @@ def server_command(ctx, kv):
         opt("--context-shift")
         opt("--keep", KEEP_TOKENS)
     opt("--sse-ping-interval", 10)
-    opt("--cors-origins", "*")                  # MCP tools default CORS to localhost-only; the tunnel/iframe origins differ
+    opt("--cors-origins", "*")                  # MCP tools default CORS to localhost-only; the tunnel origins differ
     if USE_TEMPLATE_FILE and TEMPLATE_OK[0]:
         opt("--chat-template-file", TEMPLATE_FILE)
     opt("--ui-config", ui_config)
@@ -1636,15 +1636,46 @@ def smoke_test(ctx):
             print(f"   \u26a0\ufe0f tool-call self-test failed: {str(e)[:200]}")
 
 # ---------------- public link ----------------
+LINK_DNS_WAIT = 1500       # seconds to wait for a slow Cloudflare quick-tunnel DNS record (do not restart!)
+LINK_HEALTH_WAIT = 180     # seconds allowed for public HTTPS /health once DNS exists and the model is ready
+LINK_POLL = 5              # seconds between verification attempts
+LINK_PROGRESS = 30         # seconds between "still waiting" progress lines
+
 def tunnel_ready():
     try:
         return LOCAL.get(f"http://127.0.0.1:{METRICS_PORT}/ready", timeout=3).status_code == 200
     except requests.RequestException:
         return False
 
+def tunnel_host(url):
+    return url.split("://", 1)[-1].split("/", 1)[0]
+
+def doh_record(host):
+    """True = public A/AAAA exists, False = DoH answered 'no record', None = DoH unreachable."""
+    for base, headers in (("https://cloudflare-dns.com/dns-query", {"accept": "application/dns-json"}),
+                          ("https://dns.google/resolve", {})):
+        replied = False
+        for rtype in ("A", "AAAA"):
+            try:
+                r = LOCAL.get(base, params={"name": host, "type": rtype}, headers=headers, timeout=8)
+                if r.status_code != 200:
+                    continue
+                j = r.json()
+            except (requests.RequestException, ValueError):
+                continue
+            if not isinstance(j, dict):
+                continue
+            replied = True
+            if j.get("Status") == 0 and any(x.get("type") in (1, 28) and x.get("data")
+                                             for x in (j.get("Answer") or [])):
+                return True
+        if replied:
+            return False            # answered authoritatively: no A/AAAA record yet
+    return None                     # both DoH endpoints failed
+
 def url_answers(url):
     try:
-        return requests.get(url + "/health", timeout=8).status_code == 200
+        return LOCAL.get(url + "/health", timeout=10).status_code == 200   # ignore HTTP(S)_PROXY
     except requests.RequestException:
         return False
 
@@ -1652,38 +1683,109 @@ def start_cloudflare():
     pkill("cloudflared")
     time.sleep(1)
     for attempt in range(3):
-        p = subprocess.Popen([CF, "tunnel", "--url", f"http://127.0.0.1:{PORT}",
-                              "--protocol", "http2", "--no-autoupdate",
-                              "--metrics", f"127.0.0.1:{METRICS_PORT}"],
-                             stdout=open(TLOG, "w"), stderr=subprocess.STDOUT)
+        try:
+            out = open(TLOG, "w")
+            p = subprocess.Popen([CF, "tunnel", "--url", f"http://127.0.0.1:{PORT}",
+                                  "--protocol", "http2", "--no-autoupdate",
+                                  "--metrics", f"127.0.0.1:{METRICS_PORT}"],
+                                 stdout=out, stderr=subprocess.STDOUT)
+            out.close()                         # the child keeps its descriptor
+        except Exception as e:                  # missing/broken binary
+            print(f"\u26a0\ufe0f cloudflared could not start ({str(e)[:120]}) - continuing without a public link.")
+            return None, None
         url = None
         for _ in range(60):
             if p.poll() is not None:
                 break
             try:
-                found = [u for u in re.findall(r"https://[-a-z0-9]+\.trycloudflare\.com", open(TLOG).read())
-                         if not u.startswith("https://api.")]
+                with open(TLOG, errors="replace") as f:
+                    found = [u for u in re.findall(r"https://[-a-z0-9]+\.trycloudflare\.com", f.read())
+                             if not u.startswith("https://api.")]
             except OSError:
                 found = []
             if found:
                 url = found[0]
                 break
             time.sleep(1)
-        if url:
-            for _ in range(30):   # wait until the link actually answers
-                if p.poll() is not None:
+        if not url:
+            print("\u26a0\ufe0f cloudflared did not issue a quick-tunnel address; retrying...")
+            stop(p)
+            time.sleep(3)
+            continue
+
+        # Cloudflare quick-tunnel DNS provisioning can lag many minutes (cloudflared#1835):
+        # /ready + the printed URL appear long before the public record resolves. Never show the
+        # link before DoH + public HTTPS /health succeed, and do NOT restart cloudflared while
+        # waiting (a restart creates a new hostname and starts the DNS wait over).
+        host = tunnel_host(url)
+        t0 = time.time()
+        next_note = t0 + LINK_PROGRESS
+        deadline = t0 + LINK_DNS_WAIT
+        dns_ok_at = None
+        dns_timeout = False
+        print(f"   \u23f3 Waiting for Cloudflare to publish {host} in public DNS "
+              "(quick-tunnel provisioning can take several minutes; tunnel kept alive)...", flush=True)
+        while True:
+            if p.poll() is not None:
+                print("\u26a0\ufe0f cloudflared exited while waiting for the link; restarting...")
+                break
+            now = time.time()
+            if not tunnel_ready():
+                if now - t0 > 90:               # still not connected to the edge after 90 s
+                    print("\u26a0\ufe0f cloudflared did not connect to the Cloudflare edge; restarting...")
                     break
-                if tunnel_ready() and url_answers(url):
+                time.sleep(LINK_POLL)
+                continue
+            if dns_ok_at is None:
+                dns_state = doh_record(host)
+                if dns_state is True:
+                    dns_ok_at = now
+                    deadline = now + LINK_HEALTH_WAIT
+                    print(f"   \u2705 Public DNS record found for {host}; checking HTTPS /health...", flush=True)
+                elif dns_state is None and url_answers(url):
+                    # DoH endpoints blocked from this network, but the public HTTPS check works
+                    print(f"   \u2705 Public link verified ({host}).", flush=True)
                     return p, url
-                time.sleep(2)
-            if p.poll() is None and tunnel_ready():
-                return p, url          # connected; the edge may just need a few more seconds
+                else:
+                    if now >= deadline:
+                        print(f"\u26a0\ufe0f {host} still has no public DNS after {LINK_DNS_WAIT // 60} min; "
+                              "restarting the tunnel...")
+                        dns_timeout = True
+                        break
+                    if now >= next_note:
+                        print(f"   \u23f3 Still waiting for public DNS for {host} "
+                              f"({int(now - t0)}s elapsed; tunnel kept alive)...", flush=True)
+                        next_note = now + LINK_PROGRESS
+                    time.sleep(LINK_POLL)
+                    continue
+            if url_answers(url):
+                print(f"   \u2705 Public link verified ({host}).", flush=True)
+                return p, url
+            if server_healthy():
+                if now >= deadline:
+                    print("\u26a0\ufe0f Public DNS exists but the HTTPS /health check still fails; "
+                          "restarting the tunnel...")
+                    break
+            else:
+                deadline = now + LINK_HEALTH_WAIT   # model still loading: do not blame the tunnel
+            time.sleep(LINK_POLL)
         stop(p)
         time.sleep(3)
+        if dns_timeout:
+            return None, None
     return None, None
 
-def link_alive(handle):
-    return handle is not None and handle.poll() is None and tunnel_ready()
+def link_alive(handle, url=None):
+    if handle is None or handle.poll() is not None or not tunnel_ready():
+        return False
+    if not url:
+        return False
+    dns_state = doh_record(tunnel_host(url))
+    if dns_state is False:
+        return False
+    if not server_healthy():
+        return True             # the model server is the problem, not the tunnel
+    return url_answers(url)
 
 def show_link(url, title):
     display(HTML(f'<div style="font-size:16px;margin:8px 0">{title} <b><a href="{url}" target="_blank">{url}</a></b></div>'))
@@ -1762,12 +1864,6 @@ def main():
 
     tunnel, public_url = None, None
     try:
-        from google.colab import output
-        # Colab's private new-tab links (*.prod.colab.dev) return 404 in modern browsers,
-        # so only the in-notebook view is shown; use the public link for a full tab.
-        if SHOW_INLINE:
-            print("\U0001F4AC Chat inside the notebook (private, only you):")
-            output.serve_kernel_port_as_iframe(PORT, height=850)
         if LINK_MODE != "off":
             if link_thread.is_alive():
                 print(f"\u23f3 Waiting for the public link ({LINK_MODE})...")
@@ -1775,9 +1871,9 @@ def main():
             tunnel, public_url = link.get("handle"), link.get("url")
             if public_url:
                 show_link(public_url, "\U0001F30D Public link:")
-                print("   (If it says it can't be reached, wait 30 s and refresh, or open it in an incognito window.)")
+                print("   (Verified reachable before being shown; if it stops working, Cell 2 reconnects automatically.)")
             else:
-                print("\u26a0\ufe0f The public link didn't start yet - it keeps retrying below. The chat above works meanwhile.")
+                print("\u26a0\ufe0f The public link is not ready yet - it keeps retrying below.")
 
         print("\nHow to use: open a link \u2192 type your message. Long text/code (1,000+ lines) is fine: paste it or attach the file.")
         if WEB_BACKEND != "off":
@@ -1819,8 +1915,8 @@ def main():
 
             # 2) public link
             if LINK_MODE != "off":
-                bad_ticks = 0 if link_alive(tunnel) else bad_ticks + 1
-                if tunnel is None or bad_ticks >= 3:
+                bad_ticks = 0 if link_alive(tunnel, public_url) else bad_ticks + 1
+                if tunnel is None or tunnel.poll() is not None or bad_ticks >= 3:
                     tunnel_restarts += 1
                     print(f"\u26a0\ufe0f Public link dropped - reconnecting (#{tunnel_restarts})...")
                     stop(tunnel)
@@ -1831,6 +1927,8 @@ def main():
                         show_link(public_url, "\U0001F30D NEW public link (the old one no longer works):")
                     elif new_url:
                         print("\u2705 Public link reconnected (same address).")
+                    else:
+                        print("\u26a0\ufe0f Public link still unavailable - it keeps retrying below.")
 
             # 3) heartbeat every 10 min
             mins = int((time.time() - start) // 60)

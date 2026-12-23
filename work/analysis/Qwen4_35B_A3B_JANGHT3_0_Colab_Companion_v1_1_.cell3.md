@@ -37,7 +37,7 @@ The notebook retries with the encoder on the CPU, then text-only. CPU vision is 
 
 ### Public link does not open
 
-Cloudflare quick tunnels are best-effort. The in-notebook chat always works over Colab's private link. Wait 30 s and refresh; the main loop reconnects a dropped tunnel. Corporate networks / some regions block `trycloudflare.com`.
+Cloudflare quick-tunnel DNS provisioning can lag several minutes (sometimes 20+ minutes): cloudflared may be connected locally while the public hostname still returns NXDOMAIN. Cell 2 checks DNS through DNS-over-HTTPS and verifies the public HTTPS `/health` endpoint before showing a link, keeps the tunnel alive while waiting, and only restarts it on a real failure. If a displayed link stops opening, wait a minute and refresh; if it stays down, the keep-alive loop reconnects and prints a new address. Re-running Cell 2 also creates a new address; the old one dies. Corporate networks / some regions block `trycloudflare.com`.
 
 ### Web tools return nothing
 

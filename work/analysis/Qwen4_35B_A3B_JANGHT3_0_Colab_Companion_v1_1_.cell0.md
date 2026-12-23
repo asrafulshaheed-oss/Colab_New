@@ -56,7 +56,7 @@ This is a **companion / twin**, not the JANG file. It is honest about the trade:
 | Step | Cell | What happens | Typical time |
 |---|---|---|---|
 | 1 | **1️⃣ Setup** | downloads the prebuilt llama.cpp CUDA binary (**no 15–25 min compile**), the 23.1 GB GGUF and the 0.9 GB vision encoder in parallel | 2–5 min on a fast HF CDN |
-| 2 | **2️⃣ Launch** | analytic first-fit context, starts `llama-server`, opens the chat, prints the public link | 1–3 min model load |
+| 2 | **2️⃣ Launch** | analytic first-fit context, starts `llama-server`, verifies and prints the public link | 1–3 min model load |
 
 Pick **Runtime → Change runtime type → T4 GPU** first. Keep Cell 2 running; stop it to shut down.
 
@@ -91,7 +91,7 @@ Critical path: `max(model_download, prebuilt_download, tools)`, not `download + 
 * **Preflight `--help`**: unsupported optional flags are dropped before launch, instead of discovering them by reloading the model.
 * **Web probe in parallel** with the model load; its network latency is hidden.
 * **Self-tests after the chat is ready**, on a daemon thread; they no longer delay the first token or the public link.
-* Shorter tunnel verification (20 s instead of 60 s) with the same reconnect loop.
+* **Patient tunnel verification**: waits for the public Cloudflare DNS record via DNS-over-HTTPS and checks HTTPS `/health` before showing the link, keeping the tunnel alive instead of restarting it.
 
 ---
 
@@ -101,8 +101,7 @@ Critical path: `max(model_download, prebuilt_download, tools)`, not `download + 
 * **Vision** — paste or attach images; F16 encoder on the GPU (CPU fallback if VRAM is tight).
 * **Tool calls** — Qwen-style `<function=...>` calls parsed by llama.cpp.
 * **Web search + webfetch** — local MCP server with Parallel, Exa or DuckDuckGo and automatic fallback.
-* **Public link** — fresh Cloudflare quick tunnel each run.
-* **Inline chat** — always available over Colab's private link, even if the tunnel fails.
+* **Public link** — fresh Cloudflare quick tunnel each run. Cell 2 verifies the public DNS record via DNS-over-HTTPS and checks HTTPS `/health` before showing the link; Cloudflare quick-tunnel provisioning can take several minutes, and Cell 2 keeps the tunnel alive while waiting instead of restarting it.
 
 ---
 

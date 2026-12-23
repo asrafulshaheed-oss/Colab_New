@@ -804,7 +804,7 @@ def main():
         cf_status = jobs["tunnel tool"].result()
     except Exception as e:                      # optional: the chat still works without a public link
         cf_status = f"FAILED ({str(e)[:120]}) - no public link; re-run Cell 1 or set PUBLIC_LINK to Off"
-        print("\u26a0\ufe0f cloudflared could not be prepared: the public link will be skipped (inline chat still works).")
+        print("\u26a0\ufe0f cloudflared could not be prepared: the public link will be skipped.")
     web_status = jobs["web tools"].result()
     ui_status = jobs["chat UI"].result()
 

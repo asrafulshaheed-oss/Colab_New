@@ -12,10 +12,10 @@ USE_DRIVE_CACHE = False #@param {type:"boolean"}
 # The PLE table is never copied into RAM or VRAM: llama.cpp mmaps it and reads rows lazily,
 # which is what makes a 23.4 GB model usable on a 16 GB T4.
 #
-# MODEL_QUANT: 2.6bpw is the T4 default (11.87 GB weights + 11.52 GB table).
-#   3.5bpw is 15.49 GB + 11.52 GB: it fits an L4 24 GB / A100, but on a 16 GB T4 the weights
-#   alone leave no room for a useful KV cache, so AUTO_FIT switches to 2.6bpw instead.
-# AUTO_FIT: if the selected quant cannot fit this GPU even at a minimal context, use 2.6bpw.
+# MODEL_QUANT: 2.6bpw is the T4 default (11.87 GB shard 1 + 11.52 GB table; 11.1 GB on GPU).
+#   3.5bpw is 15.49 GB + 11.52 GB (14.0 GB on GPU): it fits an L4 24 GB / A100, but on a 16 GB
+#   T4 the weights leave no room for a useful KV cache, so AUTO_FIT switches to 2.6bpw instead.
+# AUTO_FIT: if the selected quant cannot fit this GPU with vision, use 2.6bpw.
 # DOWNLOAD_VISION: downloads the 0.90 GB BF16 vision encoder (mmproj) so images work.
 # USE_DRIVE_CACHE: optional Google Drive cache for the llama.cpp binary / CUDA runtime.
 #   The 23-27 GB model is deliberately not cached in Drive.
@@ -23,7 +23,8 @@ USE_DRIVE_CACHE = False #@param {type:"boolean"}
 # Speed: the official b13045 CUDA 12.8 x64 binary is downloaded when the image has
 # glibc >= 2.38 (Colab 2026.x / Ubuntu 24.04). If it cannot load, the cell falls back to a
 # source build of the same tag. Downloads (prebuilt, model shards, mmproj, cloudflared,
-# web deps, UI) run in parallel, so the critical path is max(download, binary), not the sum.
+# web deps, UI) run in parallel through hf_xet (adaptive parallel chunks for the big files),
+# so the critical path is max(download, binary), not the sum.
 
 import os, sys, time, json, shutil, struct, re, subprocess, platform, glob
 from concurrent.futures import ThreadPoolExecutor
@@ -32,19 +33,22 @@ SCRATCH     = "/content"
 QUANT       = MODEL_QUANT.split()[0]
 REPO_ID     = "oracomputing/Qwen4-35B-A3B-Ora-GGUF"
 MMPROJ_FILE = "mmproj-Qwen4-35B-A3B-BF16.gguf"
+PLE_TABLE_GB = 11.52           # shared n-gram / PLE table (shard 2), stays on SSD
+MTP_HEAD_GB = 0.49             # NextN/MTP head, loaded only while MTP is on
+TOKEN_EMBED_GB = {"2.6bpw": 0.29, "3.5bpw": 1.02}   # CPU-resident token embedding
 LLAMA_TAG   = "b13045"          # model card requires b13045+ (qwen4exp, PLE lazy loading, MTP)
 LLAMA_DIR   = "/content/llama.cpp"
 SOURCE_BIN  = f"{LLAMA_DIR}/build/bin/llama-server"
 BIN_PATH    = SOURCE_BIN        # replaced by the prebuilt path when that route wins
-STAMP       = f"{LLAMA_DIR}/build/qwen4_build_stamp.txt"
+STAMP       = f"{LLAMA_DIR}/build/qwen4_ora_build_stamp.txt"
 MODEL_DIR   = "/content/models"
 CF_PATH     = "/content/cloudflared"
-CONFIG      = "/content/qwen4_config.json"
+CONFIG      = "/content/qwen4_ora_config.json"
 BUILD_LOG   = "/content/build.log"
 CF_LOG      = "/content/cf.log"
 UI_TGZ      = "/content/llama-ui.tar.gz"
 WEBUI_SRC   = "/content/webui_src"
-CACHE_DIR   = "/content/drive/MyDrive/qwen4_cache"
+CACHE_DIR   = "/content/drive/MyDrive/qwen4_ora_cache"
 WITH_QUANTIZE = False
 
 # Official CUDA 12.8 x64 release. It is built on Ubuntu 24.04 (glibc 2.38), so it is used
@@ -57,6 +61,10 @@ CUDART_DIR    = f"/content/llama-cudart-{LLAMA_TAG}"
 CUDART_TGZ    = f"/content/.cache/cudart-{LLAMA_TAG}-cuda-12.8-x64.tar.gz"
 CUDART_URL    = (f"https://github.com/ggml-org/llama.cpp/releases/download/{LLAMA_TAG}/"
                  f"cudart-llama-{LLAMA_TAG}-bin-ubuntu-cuda-12.8-x64.tar.gz")
+# Exact b13045 release-asset sizes, used to detect (and refetch) truncated downloads
+# instead of a size threshold that a partial file can pass and then poison every rerun.
+PREBUILT_TGZ_SIZE = 230306732
+CUDART_TGZ_SIZE   = 594373621
 LD_LIBRARY_PATH = ""            # written into the config for Cell 2
 USE_CACHE   = False             # set in main() after the Drive mount attempt
 CACHED_BIN  = ""                # Drive copy of a source build (sm_xx specific)
@@ -70,10 +78,12 @@ os.environ.setdefault("CUDA_CACHE_MAXSIZE", str(2 * 1024 * 1024 * 1024))
 os.makedirs(os.environ["CUDA_CACHE_PATH"], exist_ok=True)
 os.makedirs(MODEL_DIR, exist_ok=True)
 
-# total GB on disk, rough non-PLE GB (used only if the GGUF header cannot be parsed), best first
+# (total GB on disk, GPU-resident trunk GB from the model card). The card's GPU weights
+# exclude the CPU-resident token embedding and the MTP/NextN head, which Cell 1 measures
+# separately from the real GGUF header. Best first.
 QUANTS = {
-    "3.5bpw": (27.01, 15.49),
-    "2.6bpw": (23.39, 11.87),
+    "3.5bpw": (27.01, 14.0),
+    "2.6bpw": (23.39, 11.1),
 }
 ORDER = list(QUANTS)
 
@@ -100,7 +110,7 @@ def resolve_names(files, quant):
     return hits or repo_names(quant)
 
 def choose_quant(requested, vram_mib, vision=True, auto=True):
-    """Largest quant (starting at the requested one, going smaller) whose non-PLE weights fit in VRAM."""
+    """Largest quant (starting at the requested one, going smaller) whose GPU-resident trunk weights fit in VRAM."""
     if not auto or not vram_mib:
         return requested
     order = ORDER[ORDER.index(requested):] if requested in ORDER else ORDER
@@ -163,36 +173,49 @@ def gguf_tensor_bytes(path, buf_mb=64):
     for _ in range(n_kv):
         rstr()
         skip(rd("<I"))
-    out = []
+    out, max_end, file_size = [], 0, os.path.getsize(path)
     for _ in range(n_tensors):
         name = rstr()
         nd = rd("<I")
         dims = [rd("<Q") for _ in range(nd)]
         t = rd("<I")
-        rd("<Q")                     # data offset in this shard
+        offset = rd("<Q")             # data offset in this shard
         numel = 1
         for d in dims:
             numel *= d
-        bs, ts = _GGML.get(t, (1, 1))
-        out.append((name, (numel // bs) * ts))
+        if t not in _GGML:
+            raise ValueError(f"unknown ggml type {t} for tensor {name!r}")
+        bs, ts = _GGML[t]
+        nbytes = (numel // bs) * ts
+        out.append((name, nbytes))
+        max_end = max(max_end, offset + nbytes)
+    if max_end > file_size:          # header parses, but the tensor data itself is truncated
+        raise ValueError(f"truncated GGUF: tensors end at {max_end} bytes, file is {file_size}")
     return out
 
 def measure_model(paths):
-    """(total_on_disk, ple_bytes, tokens_on_cpu) for a model split across shard files.
+    """(total_on_disk, ple_bytes, token_embd_bytes, mtp_bytes) for a model split across shard files.
 
     llama.cpp keeps `token_embd.weight` on the CPU by design (llama-model.cpp sets
     dev_input to the CPU backend), while `output.weight` is offloaded with the last layer.
-    Subtracting only the PLE table + token embedding gives the real GPU-resident size.
+    The NextN/MTP block (the `blk.<last>` block holding the `.nextn.` tensors) is skipped
+    entirely when MTP is off and loaded when it is on, so it is measured separately.
+    Subtracting the PLE table, token embedding and MTP block gives the trunk GPU size.
     """
-    total = ple = tok = 0
+    total = ple = tok = mtp = 0
     for p in paths:
         total += os.path.getsize(p)
-        for name, nbytes in gguf_tensor_bytes(p):
+        tensors = gguf_tensor_bytes(p)
+        mtp_blocks = {n.split(".")[1] for n, _ in tensors
+                      if n.startswith("blk.") and ".nextn." in n and len(n.split(".")) > 2}
+        for name, nbytes in tensors:
             if "per_layer_token_embd" in name:
                 ple += nbytes
             elif name == "token_embd.weight":
                 tok += nbytes
-    return total, ple, tok
+            elif mtp_blocks and name.startswith("blk.") and name.split(".")[1] in mtp_blocks:
+                mtp += nbytes
+    return total, ple, tok, mtp
 # ==== PURE-END ====
 
 
@@ -378,6 +401,51 @@ def find_cudart():
             return d
     return ""
 
+def _tgz_complete(path, expected):
+    return bool(expected) and os.path.exists(path) and os.path.getsize(path) == expected
+
+def fetch_tgz(url, path, expected):
+    """Download `url` to `path` until it has exactly the pinned release size.
+
+    A wrong-size file is a truncated earlier download: delete and refetch it rather
+    than letting it poison every later run (the old "< 200 MB" / "< 500 MB" heuristics
+    kept partial files above those thresholds forever)."""
+    for attempt in range(2):
+        if _tgz_complete(path, expected):
+            return True
+        if os.path.exists(path):
+            os.remove(path)
+        os.makedirs(os.path.dirname(path), exist_ok=True)
+        try:
+            run(["wget", "-q", "--tries=3", "-O", path, url], BUILD_LOG, retries=3)
+        except Exception:
+            if os.path.exists(path):
+                os.remove(path)
+            if attempt == 1:
+                raise
+            continue
+        if _tgz_complete(path, expected):
+            return True
+        if os.path.exists(path):
+            os.remove(path)          # wget finished but short: refetch once
+    return False
+
+def extract_tgz(tgz, dest, url, expected):
+    """Download (verified) if needed, then extract; a corrupt archive is refetched once."""
+    for attempt in range(2):
+        if not _tgz_complete(tgz, expected) and not fetch_tgz(url, tgz, expected):
+            raise RuntimeError(f"could not download a complete {os.path.basename(tgz)}")
+        shutil.rmtree(dest, ignore_errors=True)
+        os.makedirs(dest, exist_ok=True)
+        try:
+            run(["tar", "-xzf", tgz, "-C", dest, "--strip-components=1"], BUILD_LOG)
+            return
+        except Exception:
+            if os.path.exists(tgz):
+                os.remove(tgz)       # right size but corrupt: force a refetch
+            if attempt == 1:
+                raise
+
 def ensure_cudart():
     d = find_cudart()
     if d:
@@ -387,15 +455,8 @@ def ensure_cudart():
             and glob.glob(f"{cached}/libcublasLt.so.12*")):
         return cached
     try:
-        if os.path.exists(CUDART_TGZ) and os.path.getsize(CUDART_TGZ) < 500_000_000:
-            os.remove(CUDART_TGZ)                # interrupted download
-        if not os.path.exists(CUDART_TGZ):
-            os.makedirs(os.path.dirname(CUDART_TGZ), exist_ok=True)
-            run(["wget", "-q", "--tries=3", "-O", CUDART_TGZ, CUDART_URL], BUILD_LOG, retries=3)
         if not os.path.exists(f"{CUDART_DIR}/libcudart.so.12"):
-            shutil.rmtree(CUDART_DIR, ignore_errors=True)
-            os.makedirs(CUDART_DIR, exist_ok=True)
-            run(["tar", "-xzf", CUDART_TGZ, "-C", CUDART_DIR, "--strip-components=1"], BUILD_LOG)
+            extract_tgz(CUDART_TGZ, CUDART_DIR, CUDART_URL, CUDART_TGZ_SIZE)
     except Exception as e:
         print(f"\u26a0\ufe0f  Could not prepare the CUDA runtime ({str(e)[:120]}); using the source build.")
         return ""
@@ -447,16 +508,10 @@ def install_prebuilt():
         return ""
     save_cudart_cache(cudart)
     try:
-        if os.path.exists(PREBUILT_TGZ) and os.path.getsize(PREBUILT_TGZ) < 200_000_000:
-            os.remove(PREBUILT_TGZ)              # interrupted download
-        if not os.path.exists(PREBUILT_TGZ):
-            os.makedirs(os.path.dirname(PREBUILT_TGZ), exist_ok=True)
-            print("\u23f3 Downloading the prebuilt llama.cpp CUDA binary (230 MB, no compile)...")
-            run(["wget", "-q", "--tries=3", "-O", PREBUILT_TGZ, PREBUILT_URL], BUILD_LOG, retries=3)
         if not os.path.exists(f"{PREBUILT_DIR}/llama-server"):
-            shutil.rmtree(PREBUILT_DIR, ignore_errors=True)
-            os.makedirs(PREBUILT_DIR, exist_ok=True)
-            run(["tar", "-xzf", PREBUILT_TGZ, "-C", PREBUILT_DIR, "--strip-components=1"], BUILD_LOG)
+            if not _tgz_complete(PREBUILT_TGZ, PREBUILT_TGZ_SIZE):
+                print("\u23f3 Downloading the prebuilt llama.cpp CUDA binary (230 MB, no compile)...")
+            extract_tgz(PREBUILT_TGZ, PREBUILT_DIR, PREBUILT_URL, PREBUILT_TGZ_SIZE)
             os.chmod(f"{PREBUILT_DIR}/llama-server", 0o755)
         set_ld([PREBUILT_DIR, cudart])
         if not binary_ok(f"{PREBUILT_DIR}/llama-server"):
@@ -583,11 +638,11 @@ def get_cloudflared():
 
 PIP_LOCK = threading.Lock()
 
-def pip_install(pkgs):
+def pip_install(pkgs, timeout=600):
     with PIP_LOCK:
         try:
             p = subprocess.run([sys.executable, "-m", "pip", "install", "-q", "--no-input"] + pkgs,
-                               capture_output=True, text=True, timeout=600)
+                               capture_output=True, text=True, timeout=timeout)
         except subprocess.TimeoutExpired:
             return False, "pip timed out"
     return p.returncode == 0, (p.stderr or p.stdout or "").strip()[-200:]
@@ -684,6 +739,31 @@ def wait_jobs(jobs, t0):
 
 
 # ======================= model download =======================
+def ensure_fast_downloads():
+    """Use HF's Xet backend when possible.
+
+    Xet transfers a large file in adaptive parallel chunks (up to 64 streams in current
+    releases, scaled to available memory) instead of one HTTP stream.  It is the official
+    Hugging Face accelerator, so it keeps retries/resume/corruption checks correct.
+    """
+    try:
+        import hf_xet  # noqa: F401
+        return "hf_xet"
+    except Exception:
+        pass
+    ok, err = pip_install(["hf_xet"], timeout=120)
+    if ok:
+        try:
+            import importlib; importlib.invalidate_caches()   # same-process pip install may be import-invisible
+            import hf_xet  # noqa: F401
+            return "hf_xet (installed)"
+        except Exception as e:
+            print(f"   (hf_xet installed but not usable: {str(e)[:80]})")
+    else:
+        print(f"   (hf_xet install skipped: {err[:100]})")
+    print("   (using the standard resumable HTTP download - still correct, just less parallel)")
+    return ""
+
 def download_mmproj(files, token):
     if not DOWNLOAD_VISION:
         return ""
@@ -693,17 +773,22 @@ def download_mmproj(files, token):
     if MMPROJ_FILE in cands:
         name = MMPROJ_FILE
     else:
-        for tag in ("f16", "bf16", "f32"):
+        for tag in ("bf16", "f16", "f32"):   # the model card ships the BF16 encoder
             name = next((f for f in cands if tag in f.lower()), "")
             if name:
                 break
         name = name or (cands[0] if cands else MMPROJ_FILE)
     for attempt in range(3):
         try:
-            return hf_hub_download(REPO_ID, name, local_dir=MODEL_DIR, token=token)
+            return hf_hub_download(REPO_ID, name, local_dir=MODEL_DIR, token=token if attempt < 2 else None)  # last try tokenless: a stale HF_TOKEN must not fail a public repo
         except Exception as e:
             print(f"⚠️ vision encoder download attempt {attempt + 1}/3 failed: {str(e)[:160]}")
             time.sleep(10 * (attempt + 1))
+    for cand in cands:               # an encoder left by an earlier run beats none at all
+        p = os.path.join(MODEL_DIR, cand)
+        if os.path.exists(p) and os.path.getsize(p) > 100_000_000:
+            print(f"vision encoder download failed; reusing the existing {cand}.")
+            return p
     print("⚠️ Could not download the vision encoder - continuing text-only (re-run Cell 1 to retry).")
     return ""
 
@@ -713,6 +798,7 @@ def download_model():
         import huggingface_hub  # noqa
     except ImportError:
         pip_install(["huggingface_hub"])
+    ensure_fast_downloads()
     from huggingface_hub import hf_hub_download, list_repo_files
     token = hf_token() or None
     files = []
@@ -722,18 +808,30 @@ def download_model():
         print(f"   (could not list repo files: {e}; using the known file names)")
     names = resolve_names(files, QUANT)
     print(f"   files: {', '.join(names)}")
-    for old in os.listdir(MODEL_DIR):
-        if old.endswith(".gguf") and not old.startswith("mmproj") and old not in names:
+    keep = set(names)
+    for root, _dirs, old_files in os.walk(MODEL_DIR):
+        if f"{os.sep}.cache" in root:
+            continue
+        for old in old_files:
+            p = os.path.join(root, old)
+            if (old.endswith(".gguf") or os.path.islink(p)) and not old.startswith("mmproj") and old not in keep:
+                try:
+                    os.remove(p)
+                    print(f"   removed old {os.path.relpath(p, MODEL_DIR)}")
+                except OSError:
+                    pass
+    for root, _dirs, _old_files in os.walk(MODEL_DIR, topdown=False):   # drop empty old folders
+        if root != MODEL_DIR and f"{os.sep}.cache" not in root and not os.listdir(root):
             try:
-                os.remove(os.path.join(MODEL_DIR, old))
-                print(f"   removed old {old}")
+                os.rmdir(root)
             except OSError:
                 pass
+
     def fetch(name):
         last = None
         for attempt in range(4):
             try:
-                return hf_hub_download(REPO_ID, name, local_dir=MODEL_DIR, token=token)
+                return hf_hub_download(REPO_ID, name, local_dir=MODEL_DIR, token=token if attempt < 3 else None)  # last try tokenless (stale-token guard)
             except Exception as e:
                 last = e
                 print(f"⚠️ {name} attempt {attempt + 1}/4 failed: {str(e)[:180]}")
@@ -806,22 +904,26 @@ def main():
         cf_status = jobs["tunnel tool"].result()
     except Exception as e:                      # optional: the chat still works without a public link
         cf_status = f"FAILED ({str(e)[:120]}) - no public link; re-run Cell 1 or set PUBLIC_LINK to Off"
-        print("\u26a0\ufe0f cloudflared could not be prepared: the public link will be skipped (inline chat still works).")
+        print("\u26a0\ufe0f cloudflared could not be prepared: the public link will be skipped.")
     web_status = jobs["web tools"].result()
     ui_status = jobs["chat UI"].result()
 
     try:
-        total_bytes, ple_bytes, tok_bytes = measure_model(parts)
+        total_bytes, ple_bytes, tok_bytes, mtp_bytes = measure_model(parts)
     except Exception as e:                      # header layout changed / buffer too small - fall back to the table
         print(f"   (GGUF header scan failed: {str(e)[:120]}; using the published size table)")
         total_bytes = int(sum(os.path.getsize(x) for x in parts))
-        ple_bytes = int((QUANTS[QUANT][0] - QUANTS[QUANT][1]) * 1e9)
-        tok_bytes = 0
+        ple_bytes = int(PLE_TABLE_GB * 1e9)
+        tok_bytes = int(TOKEN_EMBED_GB.get(QUANT, 0.29) * 1e9)
+        mtp_bytes = int(MTP_HEAD_GB * 1e9)
     if ple_bytes <= 0:                          # tensor naming changed: use the published split
-        ple_bytes = int((QUANTS[QUANT][0] - QUANTS[QUANT][1]) * 1e9)
+        ple_bytes = int(PLE_TABLE_GB * 1e9)
     nonple_mib = max(0.0, (total_bytes - ple_bytes) / 1048576)
     # token_embd.weight is deliberately CPU-resident in llama.cpp; PLE is lazy on SSD.
-    gpu_mib = max(0.0, (total_bytes - ple_bytes - tok_bytes) / 1048576)
+    # The NextN/MTP block is skipped when MTP is off and loaded when it is on, so it is stored
+    # separately (mtp_mib) and Cell 2 adds it only while MTP speculative decoding is enabled.
+    mtp_mib = mtp_bytes / 1048576
+    gpu_mib = max(0.0, (total_bytes - ple_bytes - tok_bytes - mtp_bytes) / 1048576)
     if gpu_mib <= 0:
         gpu_mib = QUANTS[QUANT][1] * 1e9 / 1048576
     if nonple_mib <= 0:
@@ -829,10 +931,10 @@ def main():
     ple_gb = ple_bytes / 1e9
 
     cfg = {"model": parts[0], "parts": parts, "quant": QUANT, "bin": BIN_PATH,
-           "cloudflared": CF_PATH, "tag": LLAMA_TAG, "ui_tag": LLAMA_TAG,
+           "repo": REPO_ID, "cloudflared": CF_PATH, "tag": LLAMA_TAG, "ui_tag": LLAMA_TAG,
            "webui_src": WEBUI_SRC, "mmproj": mmproj_path,
            "ld_library_path": LD_LIBRARY_PATH,
-           "nonple_mib": nonple_mib, "gpu_mib": gpu_mib, "ple_gb": ple_gb,
+           "nonple_mib": nonple_mib, "gpu_mib": gpu_mib, "mtp_mib": mtp_mib, "ple_gb": ple_gb,
            "total_gb": total_bytes / 1e9}
     with open(CONFIG, "w") as f:
         json.dump(cfg, f)
@@ -841,8 +943,8 @@ def main():
         print("   (on this image the source build was required; later sessions reuse it through the Drive cache)")
     print(f"✅ Model:       {os.path.basename(parts[0])} + {len(parts) - 1} more shard(s) "
           f"({total_bytes/1e9:.1f} GB on disk, {QUANT})")
-    print(f"✅ GPU weights: {gpu_mib/1024:.1f} GiB on the T4 (token embedding stays in RAM; "
-          f"the {ple_gb:.1f} GB PLE table stays on SSD, read lazily)")
+    print(f"✅ GPU weights: {gpu_mib/1024:.1f} GiB trunk + {mtp_mib:.0f} MiB MTP head when MTP is on "
+          f"(token embedding stays in RAM; the {ple_gb:.1f} GB PLE table stays on SSD, read lazily)")
     print("✅ Vision:      " + (f"{os.path.basename(mmproj_path)} ({os.path.getsize(mmproj_path)/1e9:.2f} GB)" if mmproj_path else "not downloaded (text-only)"))
     print(f"✅ Tunnel tool: {cf_status}")
     print(f"✅ Web tools:   {web_status}")
