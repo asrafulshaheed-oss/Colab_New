@@ -1,0 +1,30 @@
+
+
+/home/boss/Shared/All-Projects/Github_Projects/Series-C/Colab_New/Qwen4_35B_A3B_Uncensored_GSQ_RCO_Colab_Companion_v1.ipynb
+
+don't touch or modify this
+only analyze and read that file , your task it to make new colab file of https://huggingface.co/ISTA-DASLab/Qwen4-35B-A3B-GSQ-RCO-GGUF/
+I think they are basically same in architectures ,
+
+default model should be  Qwen4-35B-A3B-GSQ-RCO-IQ2_S.gguf (it might tell you to get other part of  gguf from else where so read the website and all other related websites carefully and also see community guideline , do deep research online like FBI ) though I should have options to choose
+max reasoning and possible max context should be default too
+care for time complexity and parallel system to process and download like Qwen3.5-9B-Uncensored_Colab_Chat_v1.ipynb colab file has
+
+double check for any issues and bugs ,
+keep colab file in same dir , keep all your work in same dir .
+
+don't edit or modify any existing files
+
+you can read and analyze all files
+
+also look for architectures in hugging face or some trusted websites
+
+architectures : I mean muse 1.5 can be different from existing colab file of qwen architectures of ai model
+so make sure everything is perfecet
+
+you can do deep research online
+
+remember I wanna run it in google colab free tier (  tesla4 gpu with 15GB vram and 10+GB system ram )
+
+
+your only working dir is : /mnt/shared/All-Projects/Github_Projects/Series-C/Colab_New/
